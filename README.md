@@ -7,6 +7,7 @@ Status:
 - **M1 (privacy core)**: PII redaction, `SafeText`, the egress guard, `hearth redact`, `hearth egress`.
 - **M2 (sources)**: files, Apple Notes, iMessage, WhatsApp readers; `hearth sources`.
 - **M3 (triage)**: on-device keep / junk / sensitive judgement with Ollama; `hearth ingest`, `hearth items`.
+- **M4 (knowledge base)**: an editable Obsidian-style Markdown folder; `hearth kb`.
 
 ## Data sources
 
@@ -40,6 +41,33 @@ once loaded). Deny-terms mark an item sensitive before the model sees it; malfor
 counts as junk; a "keep" whose summary names a sensitive subject (health, finances, legal,
 credentials, …) is re-classified as sensitive; kept summaries are redacted before storage.
 Junk and sensitive items store no text at all, and their titles are never printed.
+
+## Knowledge base
+
+```sh
+.venv/bin/hearth kb            # build / update ~/Hearth Knowledge
+.venv/bin/hearth kb status     # notes, pending items, which model writes overviews
+.venv/bin/hearth kb open       # open the folder (or point Obsidian at it)
+.venv/bin/hearth kb --rebuild  # rewrite every overview from scratch
+```
+
+```
+~/Hearth Knowledge/
+  README.md            index + a short portrait of you
+  Topics/<Topic>.md    overview, people, related topics, timeline
+  People/<Name>.md     topics and mentions
+```
+
+You stay in charge of every note:
+- Hearth only rewrites the part between `<!-- hearth:begin … -->` and `<!-- hearth:end -->`.
+  Write your own notes anywhere else (there's a "My notes" heading for that).
+- Change `hearth: managed` to `hearth: locked` at the top of a note to freeze it.
+- Remove the two markers and the note is entirely yours.
+- Delete a note and Hearth never recreates it (`hearth kb --restore` brings deleted notes back).
+
+Overviews are written by the local model; if `[llm.cloud]` is enabled for `kb`, they go through
+the egress guard instead (redacted and logged). Timelines are built directly from stored
+summaries. Set `[profile] names = ["Your Name"]` so you're never listed as one of your contacts.
 
 ## Privacy model
 

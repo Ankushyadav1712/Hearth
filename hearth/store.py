@@ -16,9 +16,9 @@ from typing import Any, Iterator
 
 from . import config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-SCHEMA = """
+SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS items (
     id            INTEGER PRIMARY KEY,
     source        TEXT NOT NULL,
@@ -93,6 +93,21 @@ CREATE TABLE IF NOT EXISTS runs (
 """
 
 
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS kb_notes (
+    path        TEXT PRIMARY KEY,          -- relative to the knowledge-base folder
+    kind        TEXT NOT NULL CHECK (kind IN ('index', 'topic', 'person')),
+    name        TEXT NOT NULL,
+    overview    TEXT,
+    updated_at  REAL NOT NULL,
+    deleted     INTEGER NOT NULL DEFAULT 0 -- the user deleted the file: never recreate it
+);
+"""
+
+# MIGRATIONS[n] upgrades a database from version n-1 to n.
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2}
+
+
 class Store:
     def __init__(self, path: Path | None = None):
         self.path = path or config.db_path()
@@ -112,10 +127,10 @@ class Store:
             raise RuntimeError(
                 f"state.db schema v{version} is newer than this Hearth (v{SCHEMA_VERSION})"
             )
-        if version < SCHEMA_VERSION:
+        for target in range(version + 1, SCHEMA_VERSION + 1):
             with self.tx():
-                self.conn.executescript(SCHEMA)
-                self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                self.conn.executescript(MIGRATIONS[target])
+                self.conn.execute(f"PRAGMA user_version={target}")
 
     def close(self) -> None:
         self.conn.close()
@@ -210,6 +225,42 @@ class Store:
     def verdict_counts(self) -> dict[str, int]:
         rows = self.conn.execute("SELECT verdict, COUNT(*) n FROM items GROUP BY verdict")
         return {r["verdict"]: r["n"] for r in rows}
+
+    def forget_kb(self) -> None:
+        """Mark every kept item as not yet in the knowledge base (full rebuild)."""
+        with self.tx():
+            self.conn.execute("UPDATE items SET in_kb=0 WHERE verdict='keep'")
+
+    # --- knowledge-base notes -------------------------------------------------------------
+
+    def kb_notes(self, kind: str | None = None, include_deleted: bool = False) -> list[dict]:
+        sql = "SELECT * FROM kb_notes WHERE 1=1"
+        args: list[Any] = []
+        if kind:
+            sql += " AND kind=?"
+            args.append(kind)
+        if not include_deleted:
+            sql += " AND deleted=0"
+        return [dict(r) for r in self.conn.execute(sql + " ORDER BY name", args)]
+
+    def kb_note(self, path: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM kb_notes WHERE path=?", (path,)).fetchone()
+        return dict(row) if row else None
+
+    def save_kb_note(self, path: str, kind: str, name: str, overview: str | None) -> None:
+        with self.tx():
+            self.conn.execute(
+                """INSERT INTO kb_notes (path, kind, name, overview, updated_at, deleted)
+                   VALUES (?, ?, ?, ?, ?, 0)
+                   ON CONFLICT(path) DO UPDATE SET kind=excluded.kind, name=excluded.name,
+                     overview=COALESCE(excluded.overview, kb_notes.overview),
+                     updated_at=excluded.updated_at, deleted=0""",
+                (path, kind, name, overview, time.time()),
+            )
+
+    def mark_kb_deleted(self, path: str) -> None:
+        with self.tx():
+            self.conn.execute("UPDATE kb_notes SET deleted=1 WHERE path=?", (path,))
 
     # --- cards ----------------------------------------------------------------------------
 

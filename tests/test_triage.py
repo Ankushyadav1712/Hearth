@@ -182,3 +182,9 @@ def test_ollama_unreachable():
         raise httpx.ConnectError("refused")
     with pytest.raises(LocalLLMError, match="unreachable"):
         ollama(refuse).chat_json("s", "u", {})
+
+
+def test_self_names_are_not_people():
+    model = FakeModel(keep(people=["Ankush", "Ankush Yadav", "Sam", "Priya Yadav"]))
+    out = triage.triage(item(), model, R, self_names=["Ankush Yadav"])
+    assert out.people == ["Sam", "Priya Yadav"]

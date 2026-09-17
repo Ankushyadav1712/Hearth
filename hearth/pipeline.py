@@ -76,7 +76,7 @@ def ingest(
                     stopped = True
                     break
                 try:
-                    outcome = triage.triage(item, model, redactor)
+                    outcome = triage.triage(item, model, redactor, cfg.profile.names)
                 except LocalLLMError as e:
                     errors[name] = str(e)
                     finished = False
