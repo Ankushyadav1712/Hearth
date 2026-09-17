@@ -389,6 +389,19 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .web.app import serve
+
+    try:
+        serve(config.load(), port=args.port, open_browser=not args.no_open)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except OSError as e:
+        print(f"Could not start the dashboard on port {args.port}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -455,6 +468,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--client", default="default", help="which [mcp.clients.*] rules to use")
     s.add_argument("-n", "--limit", type=int, default=30)
     s.set_defaults(func=cmd_mcp)
+
+    s = sub.add_parser("serve", help="open the local dashboard in your browser")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--no-open", action="store_true", help="don't open a browser window")
+    s.set_defaults(func=cmd_serve)
     return p
 
 

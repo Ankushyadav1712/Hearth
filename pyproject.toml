@@ -26,5 +26,8 @@ hearth = "hearth.cli:main"
 [tool.setuptools.packages.find]
 include = ["hearth*"]
 
+[tool.setuptools.package-data]
+hearth = ["web/static/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

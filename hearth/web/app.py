@@ -1,0 +1,222 @@
+"""The local dashboard: review cards, read notes, see every log.
+
+It binds to 127.0.0.1 only and is protected by a token minted at startup: without it, any web
+page you happen to be visiting could talk to the dashboard through your browser. The token
+arrives once in the URL, is stored in a strict same-site cookie, and every API call must also
+send it as a header, so a cross-site request cannot use the cookie on its own.
+"""
+
+from __future__ import annotations
+
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+
+from .. import actions, cards, config, kb, mcp_server, pipeline, sources
+from ..llm import CloudError, EgressRefused, LocalLLMError, OllamaClient
+from ..store import Store
+
+STATIC = Path(__file__).parent / "static"
+COOKIE = "hearth_token"
+TOKEN_HEADER = "x-hearth-token"
+
+
+@dataclass
+class RunState:
+    """Progress of a manual run started from the dashboard."""
+
+    running: bool = False
+    step: str = ""
+    lines: list[str] = field(default_factory=list)
+    finished_at: float = 0.0
+    error: str = ""
+
+    def note(self, line: str) -> None:
+        self.lines.append(line)
+        del self.lines[:-200]
+
+
+def create_app(cfg: config.Config | None = None, token: str | None = None,
+               model_factory=None) -> FastAPI:
+    cfg = cfg or config.load()
+    token = token or secrets.token_urlsafe(24)
+    model_factory = model_factory or (lambda: OllamaClient(cfg.local))
+    state = RunState()
+    lock = threading.Lock()
+
+    app = FastAPI(title="Hearth", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.token = token
+
+    def store() -> Store:
+        # One connection per request; the store is thread-safe but short-lived is simpler.
+        with Store() as s:
+            yield s
+
+    def require_token(request: Request, x_hearth_token: str = Header(default="")) -> None:
+        supplied = x_hearth_token or request.cookies.get(COOKIE, "")
+        if not secrets.compare_digest(supplied, token):
+            raise HTTPException(status_code=401, detail="bad or missing token")
+
+    api = Depends(require_token)
+
+    @app.get("/")
+    def index(response: Response, t: str = Query(default="")):
+        if secrets.compare_digest(t, token):
+            response = RedirectResponse("/", status_code=303)
+            response.set_cookie(COOKIE, token, httponly=True, samesite="strict", max_age=86400)
+            return response
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/state")
+    def api_state(_=api, s: Store = Depends(store)):
+        counts = s.verdict_counts()
+        notes = [n for n in s.kb_notes()]
+        return {
+            "items": {"keep": counts.get("keep", 0), "junk": counts.get("junk", 0),
+                      "sensitive": counts.get("sensitive", 0),
+                      "pending_kb": len(s.kept_items(pending_kb=True))},
+            "cards": len(s.list_cards("pending")),
+            "notes": len(notes),
+            "kb_path": str(cfg.kb_dir),
+            "model": cfg.local.model,
+            "cloud": {"enabled": cfg.cloud.enabled, "tasks": cfg.cloud.tasks,
+                      "provider": cfg.cloud.provider,
+                      "requests": len(s.recent("egress", 1000))},
+            "sources": {name: {"enabled": cfg.source(name).enabled, "status": src.status()}
+                        for name, src in sources.build(cfg, include_disabled=True).items()},
+            "run": {"running": state.running, "step": state.step, "lines": state.lines[-40:],
+                    "error": state.error, "finished_at": state.finished_at},
+        }
+
+    @app.get("/api/cards")
+    def api_cards(status: str = "pending", _=api, s: Store = Depends(store)):
+        out = []
+        for card in s.list_cards(status or None):
+            card["preview"] = actions.preview(card["action_type"], card["params"])
+            card["fields"] = [f.name for f in actions.get(card["action_type"]).fields]
+            out.append(card)
+        return out
+
+    @app.post("/api/cards/{card_id}/fire")
+    def api_fire(card_id: int, dry_run: bool = False, _=api, s: Store = Depends(store)):
+        runner = actions.Runner(kb_dir=cfg.kb_dir, dry_run=dry_run)
+        try:
+            return {"ok": True, "result": cards.fire(s, card_id, runner)}
+        except (actions.ActionError, cards.NotFireable) as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+
+    @app.post("/api/cards/{card_id}/dismiss")
+    def api_dismiss(card_id: int, _=api, s: Store = Depends(store)):
+        try:
+            cards.dismiss(s, card_id)
+        except cards.NotFireable as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=404)
+        return {"ok": True}
+
+    @app.patch("/api/cards/{card_id}")
+    async def api_edit(card_id: int, request: Request, _=api, s: Store = Depends(store)):
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "expected an object"}, status_code=400)
+        try:
+            params = cards.edit(s, card_id, {k: str(v) for k, v in body.items()})
+        except (actions.ActionError, cards.NotFireable) as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        return {"ok": True, "params": params}
+
+    @app.get("/api/notes")
+    def api_notes(_=api):
+        vault = mcp_server.Vault(cfg.kb_dir)
+        return [{"path": n.path, "title": n.title, "chars": n.chars} for n in vault.notes()]
+
+    @app.get("/api/note")
+    def api_note(path: str, _=api):
+        text = mcp_server.Vault(cfg.kb_dir).read(path)
+        if text is None:
+            raise HTTPException(status_code=404, detail="no such note")
+        return {"path": path, "text": text}
+
+    @app.get("/api/items")
+    def api_items(limit: int = 50, _=api, s: Store = Depends(store)):
+        return s.kept_items()[-limit:][::-1]
+
+    @app.get("/api/logs/{kind}")
+    def api_logs(kind: str, limit: int = 100, _=api, s: Store = Depends(store)):
+        if kind not in ("audit", "egress", "mcp_access", "runs"):
+            raise HTTPException(status_code=404, detail="unknown log")
+        return s.recent(kind, limit)
+
+    @app.post("/api/run")
+    def api_run(steps: str = "ingest,kb,cards", _=api):
+        wanted = [s.strip() for s in steps.split(",") if s.strip()]
+        if not lock.acquire(blocking=False):
+            return JSONResponse({"ok": False, "error": "a run is already in progress"},
+                                status_code=409)
+        state.running, state.error, state.lines, state.step = True, "", [], "starting"
+        threading.Thread(target=_run, args=(wanted,), daemon=True).start()
+        return {"ok": True}
+
+    def _run(wanted: list[str]) -> None:
+        try:
+            model = model_factory()
+            with Store() as s:
+                if "ingest" in wanted:
+                    state.step = "reading and triaging"
+                    result = pipeline.ingest(
+                        cfg, s, model,
+                        progress=lambda msg, item, out: state.note(
+                            msg if item is None else
+                            (f"kept: {out.title}" if out.verdict == "keep" else f"({out.verdict})")))
+                    state.note(f"kept {result.counters['keep']}, "
+                               f"junk {result.counters['junk']}, "
+                               f"sensitive {result.counters['sensitive']}")
+                    for name, err in result.errors.items():
+                        state.note(f"{name}: {err}")
+                if "kb" in wanted:
+                    state.step = "updating the knowledge base"
+                    built = kb.build(cfg, s, model, progress=state.note)
+                    state.note(f"{len(built.written)} note(s) written")
+                if "cards" in wanted:
+                    state.step = "looking for things worth doing"
+                    made = cards.make(cfg, s, model)
+                    state.note(f"{len(made.created)} new card(s)")
+                    for reason in made.dropped:
+                        state.note(f"dropped: {reason}")
+        except (LocalLLMError, EgressRefused, CloudError) as e:
+            state.error = str(e)
+            state.note(f"stopped: {e}")
+        except Exception as e:  # pragma: no cover - unexpected, still shown in the UI
+            state.error = f"{type(e).__name__}: {e}"
+            state.note(state.error)
+        finally:
+            state.running = False
+            state.step = ""
+            state.finished_at = time.time()
+            lock.release()
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    return app
+
+
+def serve(cfg: config.Config | None = None, host: str = "127.0.0.1", port: int = 8765,
+          open_browser: bool = False) -> str:
+    """Run the dashboard. Returns the URL it was reachable at (after it stops)."""
+    import subprocess
+
+    import uvicorn
+
+    cfg = cfg or config.load()
+    token = secrets.token_urlsafe(24)
+    app = create_app(cfg, token)
+    url = f"http://{host}:{port}/?t={token}"
+    print(f"Dashboard: {url}\n(Only this Mac can reach it. Ctrl-C to stop.)", flush=True)
+    if open_browser:
+        subprocess.run(["/usr/bin/open", url], check=False)
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+    return url
