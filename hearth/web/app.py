@@ -178,6 +178,10 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
                                f"sensitive {result.counters['sensitive']}")
                     for name, err in result.errors.items():
                         state.note(f"{name}: {err}")
+                    if result.model_down:
+                        state.error = "the local model is unavailable"
+                        state.note("stopped: " + state.error)
+                        return
                 if "kb" in wanted:
                     state.step = "updating the knowledge base"
                     built = kb.build(cfg, s, model, progress=state.note)

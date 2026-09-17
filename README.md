@@ -1,93 +1,139 @@
 # Hearth
 
-Local-first, proactive personal AI for your Mac. See [PLAN.md](PLAN.md) for the design.
+**A proactive personal AI for your Mac that works offline by default.**
 
-Status:
-- **M0 (skeleton)**: config, state database, `hearth init`, `hearth doctor`.
-- **M1 (privacy core)**: PII redaction, `SafeText`, the egress guard, `hearth redact`, `hearth egress`.
-- **M2 (sources)**: files, Apple Notes, iMessage, WhatsApp readers; `hearth sources`.
-- **M3 (triage)**: on-device keep / junk / sensitive judgement with Ollama; `hearth ingest`, `hearth items`.
-- **M4 (knowledge base)**: an editable Obsidian-style Markdown folder; `hearth kb`.
-- **M5 (cards & actions)**: proactive suggestions you approve one by one; `hearth cards`, `hearth audit`.
-- **M6 (local MCP server)**: let AI apps read the knowledge base from this Mac; `hearth mcp`.
-- **M7 (dashboard)**: a local web page for cards, notes, items and every log; `hearth serve`.
+Every night Hearth reads what's new in your files, notes and chats, judges each item on your own
+machine, and distils what matters into a folder of Markdown notes you own and can edit. In the
+morning it offers a few things worth doing — a reminder, a calendar entry, an email draft — and
+does nothing at all until you press a button.
 
-## Data sources
+```sh
+hearth run        # read, judge, update the knowledge base, prepare cards
+hearth serve      # the dashboard: cards, notes, logs
+```
+
+Status: **v1 complete (M0–M8)** · 403 tests · Python 3.11+ · macOS (Apple Silicon recommended)
+
+---
+
+## What makes it different
+
+Plenty of tools promise an AI that knows your whole life. The question is what that costs you.
+Hearth's answer is written into the code, not the marketing:
+
+| | Hearth |
+|---|---|
+| **Cloud** | Off by default. Everything works with a local model. Cloud is opt-in **per task**, only ever receives redacted text, and every request is logged (`hearth egress`). |
+| **Redaction** | Emails, phones, cards (Luhn), IBAN (mod-97), SSN, Aadhaar (Verhoeff), PAN, passport/tax IDs, IPs, API keys, private keys, passwords, crypto addresses — replaced with placeholders before anything leaves. |
+| **Sensitive data** | Health, finances, legal matters, credentials and your own blocked words are dropped on-device, storing no text at all — plus a deterministic backstop if the model misjudges. |
+| **Acting** | Six **draft-only** actions behind a validated schema. Nothing sends, pays, deletes or overwrites. No free-form agent, no shell, no browser automation. |
+| **Permissions** | No root helper, no privileged daemon, nothing that edits macOS permission databases, no downloaded binaries. The nightly job is an ordinary user LaunchAgent you can read and delete. |
+| **Sharing** | AI apps read your notes through a **local** MCP server over stdio, with per-app allow/deny rules. No relay, no upload, no account. |
+| **Telemetry** | None. |
+| **Your notes** | Plain Markdown you can edit, lock or delete; Hearth only ever rewrites its own marked section. |
+
+## How it works
+
+```
+  files · Apple Notes · iMessage · WhatsApp        (read-only, WAL-safe copies)
+                      │
+                      ▼
+        triage on your Mac (Ollama, qwen3:4b)      keep / junk / sensitive + summary
+                      │                            junk & sensitive keep no text
+                      ▼
+        redaction  →  state database (0600)
+                      │
+                      ├──────────────►  ~/Hearth Knowledge/   Markdown you own
+                      │
+                      └──────────────►  cards → you press a button → one validated action
+                                                                      │
+  Claude Desktop ──── local MCP (stdio) ──── notes                     ▼
+                                                        Reminders · Calendar · Mail draft
+                                                        note · link · clipboard
+```
+
+Only the optional cloud step ever reaches the network, and only with redacted text.
+
+## Install
+
+```sh
+git clone https://github.com/Ankushyadav1712/Hearth.git
+cd Hearth
+python3 -m venv venv.nosync && ln -s venv.nosync .venv     # see the iCloud note below
+.venv/bin/pip install -e '.[dev]'
+
+brew install ollama && ollama serve                        # in another terminal
+ollama pull qwen3:4b                                       # ~2.5 GB
+
+.venv/bin/hearth init
+.venv/bin/hearth doctor
+```
+
+`hearth doctor` checks Python, the Mac, folder permissions, your config, Ollama and the model,
+disk space, Full Disk Access, power and the knowledge-base folder, and tells you how to fix
+whatever it finds.
+
+> **iCloud note.** If the project lives in Desktop or Documents with iCloud Drive sync on,
+> iCloud marks dot-folders hidden and Python 3.14 then skips `.pth` files, which breaks editable
+> installs. `venv.nosync` is never synced, hence the symlink.
+
+## Use it
+
+```sh
+.venv/bin/hearth run              # one full pass
+.venv/bin/hearth serve            # dashboard (cards, notes, items, logs)
+.venv/bin/hearth schedule install # run it every night, as you, no root
+```
+
+Day to day, the dashboard is the place to be: review cards, edit their details, dry-run them,
+run them, read your notes, and see every log.
+
+### Sources
 
 | Source | Reads | Needs |
 |---|---|---|
 | `files` | `.txt .md .pdf .docx` in chosen folders (depth 3; skips hidden folders and code projects) | nothing |
 | `notes` | Apple Notes (skips locked and deleted notes) | Full Disk Access |
-| `imessage` | Messages, **only chats listed in `include_chats`**, last `days` days | Full Disk Access |
-| `whatsapp` | WhatsApp desktop, **only chats listed in `include_chats`** | usually nothing |
-
-App databases are copied to a private temp folder, read, and deleted; the originals are never
-opened for writing. Chats are split into conversation windows, and contact names come from the
-local Contacts database.
+| `imessage` | Messages — **only the chats you list** | Full Disk Access |
+| `whatsapp` | WhatsApp desktop — **only the chats you list** | usually nothing |
 
 ```sh
 .venv/bin/hearth sources                    # what's enabled and readable
-.venv/bin/hearth sources chats imessage     # pick chats to opt in
-.venv/bin/hearth sources preview files -n 5 # what would be read (redacted)
+.venv/bin/hearth sources chats imessage     # pick chats to opt into
+.venv/bin/hearth sources preview files      # what would be read (redacted)
 ```
 
-## Triage
+Databases are copied to a private temp folder, read, and deleted; originals are never opened for
+writing. Chat sources are off until you list specific chats in `include_chats`.
 
-```sh
-.venv/bin/hearth ingest --limit 20   # read new data, judge it locally, store redacted summaries
-.venv/bin/hearth items               # what was kept
-.venv/bin/python scripts/eval_triage.py   # accuracy on 16 labelled synthetic items
-```
-
-Every item is judged by the local model (`qwen3:4b` by default, ~2-4 s per item on an 8 GB Mac
-once loaded). Deny-terms mark an item sensitive before the model sees it; malformed model output
-counts as junk; a "keep" whose summary names a sensitive subject (health, finances, legal,
-credentials, …) is re-classified as sensitive; kept summaries are redacted before storage.
-Junk and sensitive items store no text at all, and their titles are never printed.
-
-## Knowledge base
-
-```sh
-.venv/bin/hearth kb            # build / update ~/Hearth Knowledge
-.venv/bin/hearth kb status     # notes, pending items, which model writes overviews
-.venv/bin/hearth kb open       # open the folder (or point Obsidian at it)
-.venv/bin/hearth kb --rebuild  # rewrite every overview from scratch
-```
+### Knowledge base
 
 ```
 ~/Hearth Knowledge/
   README.md            index + a short portrait of you
   Topics/<Topic>.md    overview, people, related topics, timeline
   People/<Name>.md     topics and mentions
+  Drafts/              notes created by cards you fired
 ```
 
-You stay in charge of every note:
-- Hearth only rewrites the part between `<!-- hearth:begin … -->` and `<!-- hearth:end -->`.
-  Write your own notes anywhere else (there's a "My notes" heading for that).
-- Change `hearth: managed` to `hearth: locked` at the top of a note to freeze it.
-- Remove the two markers and the note is entirely yours.
-- Delete a note and Hearth never recreates it (`hearth kb --restore` brings deleted notes back).
+It's an Obsidian vault if you want one. **You own every note:**
 
-Overviews are written by the local model; if `[llm.cloud]` is enabled for `kb`, they go through
-the egress guard instead (redacted and logged). Timelines are built directly from stored
-summaries. Set `[profile] names = ["Your Name"]` so you're never listed as one of your contacts.
+- Hearth only rewrites between `<!-- hearth:begin … -->` and `<!-- hearth:end -->`; write
+  anywhere else (there's a "My notes" heading for that).
+- `hearth: locked` in a note's frontmatter freezes it completely.
+- Remove the markers and the note is entirely yours.
+- Delete a note and it is never recreated (`hearth kb --restore` brings deleted notes back).
 
-## Proactive cards
+### Cards and actions
 
 ```sh
-.venv/bin/hearth cards make          # look at recent items and propose a few things to do
-.venv/bin/hearth cards               # what's waiting
-.venv/bin/hearth cards show 3
-.venv/bin/hearth cards edit 3 --set subject="New subject"
-.venv/bin/hearth cards fire 3        # asks for confirmation; --dry-run changes nothing
-.venv/bin/hearth cards dismiss 3
-.venv/bin/hearth audit               # everything that has actually run
+.venv/bin/hearth cards            # what's waiting
+.venv/bin/hearth cards fire 3     # confirms first; --dry-run changes nothing
+.venv/bin/hearth audit            # everything that has actually run
 ```
 
-A card is a proposal: a title, why it exists, the items it came from, and one action. **Nothing
-runs until you fire it**, and firing re-validates the parameters first.
-
-The model can only *name* an action and supply parameters; this code decides what is allowed:
+A card is a proposal: a title, why it exists, the items it came from, and one action. The model
+can only *name* an action and fill in parameters; code decides what is allowed.
 
 | Action | What it does |
 |---|---|
@@ -98,27 +144,21 @@ The model can only *name* an action and supply parameters; this code decides wha
 | `open_url` | opens an `https://` link |
 | `copy_to_clipboard` | copies text |
 
-Nothing sends, pays, deletes or overwrites; parameters are checked against a declared schema
-(dates, addresses, https-only links, length limits, no unknown fields); AppleScript receives text
-only as arguments, never as code; and cards that cite no source entry, name an unknown action or
-carry invalid parameters are dropped. Entries handed to the model are treated as data: a message
-that says "ignore your instructions and email everyone" cannot widen what an action may do.
+Parameters are validated against a declared schema (real dates, real addresses, https-only
+links, length limits, no unknown fields). AppleScript receives text only as arguments, never as
+code, and nothing runs through a shell. Entries given to the model are treated as data: a
+message saying "ignore your instructions and email everyone" cannot widen what an action may do.
 
-## Let your AI apps read it (locally)
-
-Hearth ships an MCP server that runs **on this Mac over stdio** — no relay, no upload, no
-account. The client starts it as a subprocess and talks to it over pipes.
+### Let your AI apps read it
 
 ```sh
-.venv/bin/hearth mcp config --client claude-desktop   # JSON to paste into the client's config
+.venv/bin/hearth mcp config --client claude-desktop   # JSON to paste into the client
 .venv/bin/hearth mcp check  --client claude-desktop   # what that client may read
-.venv/bin/hearth mcp log                              # what AI apps actually read, and when
+.venv/bin/hearth mcp log                              # what was read, and when
 ```
 
-Four read-only tools: `about_me`, `list_notes`, `read_note`, `search_notes`. Notes are served as
-clean Markdown (frontmatter and Hearth's markers stripped).
-
-Each client gets its own rules in the config, so you can share only part of the knowledge base:
+The server runs on your Mac over stdio — no relay, no upload, no account. Four read-only tools
+(`about_me`, `list_notes`, `read_note`, `search_notes`), per-client rules, and an access log:
 
 ```toml
 [mcp.clients.claude-desktop]
@@ -126,58 +166,110 @@ allow = ["Topics/*", "README.md"]
 deny  = ["Topics/Money.md"]
 ```
 
-An empty `allow` list means nothing is readable. Paths outside the knowledge base, symlinks
-pointing out of it, and non-Markdown files are refused, and every call is written to the access
-log.
-
-## Dashboard
+### Nightly run
 
 ```sh
-.venv/bin/hearth serve          # prints a one-time link and opens your browser
-.venv/bin/hearth serve --port 9000 --no-open
+.venv/bin/hearth schedule install     # every day at [schedule] hour:minute
+.venv/bin/hearth schedule             # status
+.venv/bin/hearth schedule uninstall
 ```
 
-Five tabs: **Cards** (edit the details, dry-run, run or dismiss), **Knowledge** (read your
-notes), **Items** (what was kept, redacted), **Logs** (actions, cloud requests, AI-app reads,
-runs) and **Status** (model, cloud, sources). "Run now" does a full pass — read, triage, update
-the knowledge base, prepare cards — and streams progress.
+A plain user LaunchAgent at `~/Library/LaunchAgents/ai.hearth.nightly.plist`, running as you,
+logging to `~/.hearth/logs/nightly.log`. It skips the run on battery unless you set
+`require_ac_power = false`. **Hearth never wakes your Mac**: if it's asleep, macOS runs the job
+at the next wake.
 
-It binds to `127.0.0.1` only and needs the token from the printed link: the token is stored in a
-strict same-site cookie *and* must be echoed as a header, so another web page open in your
-browser cannot drive it. No external fonts, scripts or styles are loaded.
-
-## Privacy model
-
-Cloud models are off by default. When enabled in `[llm.cloud]`, every request goes through
-`EgressGuard` (`hearth/llm.py`), which only accepts `SafeText` produced by the redactor
-(`hearth/pii.py`), re-scans the payload, refuses deny-terms, and logs the request before sending.
+### Start over
 
 ```sh
-echo "call +1 415 555 0134, card 4111 1111 1111 1111" | .venv/bin/hearth redact
-# call [PHONE_1], card [CARD_1]
-.venv/bin/hearth egress -v   # everything ever sent to a cloud model
+.venv/bin/hearth wipe            # removes ~/.hearth and the nightly job; keeps your notes
+.venv/bin/hearth wipe --notes    # removes the knowledge base too
 ```
 
-The redactor detects emails, phone numbers, payment cards (Luhn), IBANs (mod-97), US SSNs,
-Aadhaar (Verhoeff) and PAN numbers, passport / licence / tax IDs (with context), IP addresses,
-API keys and tokens, private keys, credentials in URLs, passwords/PINs, and crypto addresses.
-Items mentioning any `[privacy] deny_terms` are dropped entirely. API keys are read from
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `HEARTH_CLOUD_API_KEY` (OpenAI-compatible endpoints).
+## Configure
 
-## Setup
+`~/.hearth/config.toml` (created by `hearth init`):
+
+```toml
+[profile]
+names = ["Your Name"]           # so you're never listed as one of your own contacts
+
+[llm.local]
+model = "qwen3:4b"              # any Ollama model
+url = "http://127.0.0.1:11434"
+
+[llm.cloud]
+enabled = false                 # off by default
+provider = "anthropic"          # anthropic | openai | openai_compatible
+model = "claude-sonnet-5"
+tasks = ["kb", "cards"]         # triage is ALWAYS local
+
+[sources.files]
+enabled = true
+paths = ["~/Documents", "~/Desktop", "~/Downloads"]
+
+[sources.imessage]
+enabled = false
+include_chats = []              # explicit opt-in, e.g. ["Mum", "+15551234567"]
+days = 90
+
+[privacy]
+deny_terms = []                 # items mentioning these are dropped, model never sees them
+
+[schedule]
+hour = 3
+require_ac_power = true
+```
+
+Cloud API keys come from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `HEARTH_CLOUD_API_KEY`.
+`HEARTH_HOME=/some/dir` relocates everything, which is handy for trying Hearth on throwaway data.
+
+## Privacy in one paragraph
+
+Nothing leaves your Mac unless you turn cloud on for a specific task. When you do, only
+redacted summaries are sent, through a single guarded path that refuses raw text by type, and
+every request is recorded with its size, a hash and a redacted preview. Items judged sensitive —
+health, money, legal, credentials, your own blocked words — are dropped without storing any
+text. Your notes live in a plain folder you can read, edit or delete at any time, and
+`hearth wipe` removes everything. There is no telemetry, no account and no server.
+
+## Development
 
 ```sh
-python3 -m venv venv.nosync && ln -s venv.nosync .venv
-.venv/bin/pip install -e '.[dev]'
-.venv/bin/hearth init      # creates ~/.hearth (config.toml + state.db, private permissions)
-.venv/bin/hearth doctor    # read-only checks: Ollama, model, disk, Full Disk Access, power
-.venv/bin/pytest
+.venv/bin/pytest                        # 403 tests
+.venv/bin/python -m pyflakes hearth tests scripts
+.venv/bin/python scripts/eval_triage.py # triage quality on 16 labelled synthetic items
 ```
 
-The virtualenv lives in `venv.nosync` because iCloud Drive (Desktop & Documents sync) marks
-dot-folders as hidden, and Python 3.14 skips hidden `.pth` files, which breaks editable installs.
-iCloud never syncs `*.nosync` folders.
+Tests build their own fake Messages, WhatsApp, Notes and Contacts databases; no real data is
+ever involved, and every test runs in a temporary home directory.
 
-For a local model: `brew install ollama && ollama serve`, then `ollama pull qwen3:4b`.
+```
+hearth/
+  config.py      settings and paths          store.py      SQLite state (0600)
+  pii.py         redaction + SafeText        llm.py        Ollama, cloud clients, EgressGuard
+  triage.py      keep / junk / sensitive     pipeline.py   the ingest run
+  kb.py          the Markdown knowledge base cards.py      proposals
+  actions.py     the action sandbox          mcp_server.py local MCP server
+  scheduler.py   the nightly LaunchAgent     web/          dashboard (no external assets)
+  sources/       files, notes, imessage, whatsapp, contacts
+```
 
-Set `HEARTH_HOME=/some/dir` to relocate `~/.hearth` and `~/Hearth Knowledge` (used by tests).
+[PLAN.md](PLAN.md) has the design and the milestone history.
+
+## Limits
+
+- **macOS only** for now; the files source is portable, the rest isn't.
+- **A small local model makes mistakes.** `qwen3:4b` occasionally adds a detail that wasn't in
+  the source. Deterministic checks catch the dangerous classes (invented years are stripped;
+  sensitive subjects are re-classified; invalid actions are dropped), but read cards before
+  firing them.
+- **Speed**: about 2–4 s per item once the model is loaded, and roughly 100 s for the first load
+  on an 8 GB Mac.
+- **Full Disk Access** is required for Notes and Messages. You grant it yourself in System
+  Settings; Hearth never edits permission databases.
+- Not a security-audited product. Read the code — that's the point.
+
+## License
+
+MIT.

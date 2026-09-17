@@ -3,7 +3,7 @@
 > Working name. A local-first, proactive personal AI for your Mac that is honest about what
 > leaves the device, safe when it acts, and open by default.
 
-Status: **DRAFT — awaiting approval before implementation**
+Status: **v1 complete** — M0–M8 shipped 2026-09-17/18. See the README for how to use it.
 Date: 2026-09-17
 
 ---
