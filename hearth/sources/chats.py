@@ -1,0 +1,112 @@
+"""Turn a chat's message stream into conversation windows (one Item each)."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import Iterable
+
+from .base import Item
+
+GAP_SECONDS = 6 * 3600
+MAX_MESSAGES = 80
+MAX_CHARS = 6000
+MAX_MESSAGE_CHARS = 1000
+
+
+@dataclass
+class Message:
+    rowid: int
+    ts: float
+    sender: str
+    text: str
+
+
+@dataclass
+class Chat:
+    key: str                  # stable chat id (guid / jid)
+    name: str                 # display name for titles and opt-in matching
+    identifiers: tuple[str, ...]
+    is_group: bool
+
+
+def load_cursor(cursor: str | None) -> dict[str, int]:
+    if not cursor:
+        return {}
+    try:
+        data = json.loads(cursor)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
+
+
+def dump_cursor(seen: dict[str, int]) -> str:
+    return json.dumps(seen, sort_keys=True)
+
+
+def matches(chat: Chat, include: Iterable[str]) -> bool:
+    """Opt-in check: a chat is read only if the user listed its name or an identifier."""
+    wanted = {w.strip().casefold() for w in include if w.strip()}
+    names = {chat.name.casefold(), chat.key.casefold(), *(i.casefold() for i in chat.identifiers)}
+    digits = {"".join(c for c in n if c.isdigit()) for n in names}
+    for w in wanted:
+        if w in names:
+            return True
+        wd = "".join(c for c in w if c.isdigit())
+        if len(wd) >= 7 and any(d.endswith(wd[-10:]) for d in digits if d):
+            return True
+    return False
+
+
+def windows(source: str, chat: Chat, messages: list[Message]) -> list[Item]:
+    items: list[Item] = []
+    current: list[Message] = []
+    size = 0
+
+    def flush():
+        nonlocal current, size
+        if current:
+            items.append(_item(source, chat, current))
+        current, size = [], 0
+
+    for m in sorted(messages, key=lambda m: (m.ts, m.rowid)):
+        text = " ".join(m.text.split())
+        if not text:
+            continue
+        if len(text) > MAX_MESSAGE_CHARS:
+            text = text[:MAX_MESSAGE_CHARS] + "…"
+        m = Message(m.rowid, m.ts, m.sender, text)
+        line = len(m.sender) + len(text) + 4
+        if current and (
+            m.ts - current[-1].ts > GAP_SECONDS
+            or len(current) >= MAX_MESSAGES
+            or size + line > MAX_CHARS
+        ):
+            flush()
+        current.append(m)
+        size += line
+    flush()
+    return items
+
+
+def _item(source: str, chat: Chat, msgs: list[Message]) -> Item:
+    day = time.strftime("%Y-%m-%d", time.localtime(msgs[0].ts))
+    lines = [f"{m.sender}: {m.text}" for m in msgs]
+    return Item(
+        source=source,
+        key=f"{chat.key}:{msgs[0].rowid}",
+        kind="chat",
+        title=f"{'Group chat' if chat.is_group else 'Chat'} with {chat.name} on {day}",
+        text="\n".join(lines),
+        ts=msgs[-1].ts,
+        meta={
+            "chat": chat.name,
+            "group": chat.is_group,
+            "messages": len(msgs),
+            "first_rowid": msgs[0].rowid,
+            "last_rowid": msgs[-1].rowid,
+        },
+    )

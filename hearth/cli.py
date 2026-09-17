@@ -66,6 +66,67 @@ def cmd_redact(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sources(args: argparse.Namespace) -> int:
+    from . import sources
+
+    cfg = config.load()
+    if args.action == "status":
+        for name, src in sources.build(cfg, include_disabled=True).items():
+            enabled = cfg.source(name).enabled
+            state = src.status()
+            extra = ""
+            if name in ("imessage", "whatsapp") and enabled:
+                n = len(cfg.source(name).include_chats)
+                extra = f"  ({n} chat{'s' if n != 1 else ''} opted in)"
+            print(f" {'on ' if enabled else 'off'}  {name:<9} {state}{extra}")
+        print("\nEnable sources in ~/.hearth/config.toml. Chat sources read only the chats you "
+              "list in include_chats (see `hearth sources chats imessage`).")
+        return 0
+
+    name = args.name
+    if name not in sources.REGISTRY:
+        print(f"Unknown source {name!r}. Choose from: {', '.join(sources.REGISTRY)}",
+              file=sys.stderr)
+        return 2
+    src = sources.get(cfg, name)
+    try:
+        if args.action == "chats":
+            if not hasattr(src, "list_chats"):
+                print(f"{name} has no chats.", file=sys.stderr)
+                return 2
+            rows = src.list_chats()
+            print(f"Chats in {name} (messages in the last {cfg.source(name).days} days). "
+                  f"Add a name or number to [sources.{name}] include_chats to opt in.\n")
+            for chat, count, included in rows[: args.limit]:
+                mark = "✓" if included else " "
+                kind = "group" if chat.is_group else "1:1  "
+                print(f" {mark} {count:>6}  {kind}  {chat.name}")
+            return 0
+
+        batch = src.read(None)
+        redactor = pii.Redactor(cfg.privacy.deny_terms)
+        print(f"{len(batch.items)} item(s) would be read from {name}. "
+              f"Showing {min(args.limit, len(batch.items))}, redacted:\n")
+        for item in batch.items[: args.limit]:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(item.ts))
+            try:
+                title = redactor.redact(item.title).text
+                body = redactor.redact(item.text[:300]).text
+            except pii.DeniedContent:
+                title, body = "[hidden: matches a deny-term]", ""
+            print(f"── {title}  ({item.kind}, {len(item.text)} chars, {when})")
+            if body:
+                print("   " + body.replace("\n", "\n   "))
+            print()
+        return 0
+    except sources.SourceUnavailable as e:
+        print(f"{name}: {e}", file=sys.stderr)
+        if e.status == sources.NEEDS_FDA:
+            print("Grant Full Disk Access to the app running Hearth in System Settings → "
+                  "Privacy & Security.", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -85,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("redact", help="redact stdin and print the result (try the redactor)")
     s.set_defaults(func=cmd_redact)
+
+    s = sub.add_parser("sources", help="show data sources, list chats, preview items")
+    s.add_argument("action", nargs="?", default="status", choices=["status", "chats", "preview"])
+    s.add_argument("name", nargs="?", default="files", help="source name (chats/preview)")
+    s.add_argument("-n", "--limit", type=int, default=20)
+    s.set_defaults(func=cmd_sources)
     return p
 
 
