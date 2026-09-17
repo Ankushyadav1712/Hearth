@@ -62,7 +62,8 @@ NOT sensitive.
 If "keep", fill in:
 - title: at most 8 words, specific ("Dinner with Sam at Nopa", not "Chat").
 - summary: 1 to 4 sentences in the third person ("The user ..."). Concrete facts: who, what, \
-when (keep dates as written), where, decisions, and anything still to do. Never copy phone \
+when (copy dates exactly as written and never add a year the item doesn't state), where, \
+decisions, and anything still to do. Never copy phone \
 numbers, emails, addresses, account numbers or codes.
 - topics: 1 to 3 lasting themes this belongs to, as short folder-style names such as \
 "Lisbon Trip", "Job Search", "Family", "Fitness". Never dates, times, or vague words like \
@@ -196,6 +197,15 @@ def parse(raw: str) -> Outcome:
     )
 
 
+YEAR_RE = re.compile(r",?\s+((?:19|20)\d{2})\b(?!\s*[-/:]\d)")
+
+
+def strip_invented_years(text: str, source: str) -> str:
+    """Small models append the current year to dates ("October 20, 2026"). Drop any year the
+    source item never mentions."""
+    return YEAR_RE.sub(lambda m: m.group(0) if m.group(1) in source else "", text)
+
+
 def triage(item: Item, model: JsonModel, redactor: pii.Redactor,
            self_names: Iterable[str] = ()) -> Outcome:
     if redactor.denied_term(f"{item.title}\n{item.text}") is not None:
@@ -204,6 +214,10 @@ def triage(item: Item, model: JsonModel, redactor: pii.Redactor,
     outcome = parse(model.chat_json(SYSTEM, user_prompt(item), SCHEMA))
     if outcome.verdict != KEEP:
         return outcome
+
+    source_text = f"{item.title}\n{item.text}"
+    outcome.title = strip_invented_years(outcome.title, source_text)
+    outcome.summary = strip_invented_years(outcome.summary, source_text)
 
     mine = {n.casefold() for n in self_names} | {
         part.casefold() for n in self_names for part in n.split()
