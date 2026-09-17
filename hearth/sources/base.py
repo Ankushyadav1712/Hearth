@@ -1,0 +1,89 @@
+"""Shared types for data sources.
+
+A source reads new data since a cursor and returns `Item`s: self-contained units of text (a file,
+a note, a window of a chat) that the triage step judges one at a time. Sources never write to the
+databases they read, and never persist raw text themselves.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# Seconds between the Unix epoch and Apple's Core Data epoch (2001-01-01).
+APPLE_EPOCH = 978307200
+
+MAX_ITEM_CHARS = 8000
+
+AVAILABLE, NOT_FOUND, NEEDS_FDA = "available", "not found", "needs Full Disk Access"
+
+
+def apple_time(value: float | int | None) -> float | None:
+    """Core Data / Messages timestamp → Unix seconds. Handles s, µs and ns resolutions."""
+    if value is None:
+        return None
+    v = float(value)
+    if v > 1e17:
+        v /= 1e9
+    elif v > 1e14:
+        v /= 1e6
+    return v + APPLE_EPOCH
+
+
+def to_apple_time(unix: float) -> float:
+    return unix - APPLE_EPOCH
+
+
+def clip(text: str, limit: int = MAX_ITEM_CHARS) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "\n[…truncated]"
+
+
+@dataclass
+class Item:
+    source: str
+    key: str                  # stable within the source
+    kind: str                 # "file" | "note" | "chat"
+    title: str
+    text: str
+    ts: float                 # Unix seconds of the newest content in the item
+    meta: dict = field(default_factory=dict)
+
+    @property
+    def content_hash(self) -> str:
+        return hashlib.sha256(f"{self.title}\n{self.text}".encode()).hexdigest()
+
+
+@dataclass
+class Batch:
+    items: list[Item]
+    cursor: str | None        # store this and pass it back next run
+
+
+class SourceUnavailable(RuntimeError):
+    def __init__(self, status: str, detail: str = ""):
+        super().__init__(f"{status}{': ' + detail if detail else ''}")
+        self.status = status
+
+
+def probe(path: Path) -> str:
+    """Can we read this file? Returns AVAILABLE, NOT_FOUND or NEEDS_FDA."""
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+        return AVAILABLE
+    except FileNotFoundError:
+        return NOT_FOUND
+    except PermissionError:
+        return NEEDS_FDA
+
+
+class Source:
+    name = ""
+
+    def status(self) -> str:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def read(self, cursor: str | None) -> Batch:  # pragma: no cover - interface
+        raise NotImplementedError

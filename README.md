@@ -5,6 +5,26 @@ Local-first, proactive personal AI for your Mac. See [PLAN.md](PLAN.md) for the 
 Status:
 - **M0 (skeleton)**: config, state database, `hearth init`, `hearth doctor`.
 - **M1 (privacy core)**: PII redaction, `SafeText`, the egress guard, `hearth redact`, `hearth egress`.
+- **M2 (sources)**: files, Apple Notes, iMessage, WhatsApp readers; `hearth sources`.
+
+## Data sources
+
+| Source | Reads | Needs |
+|---|---|---|
+| `files` | `.txt .md .pdf .docx` in chosen folders (depth 3; skips hidden folders and code projects) | nothing |
+| `notes` | Apple Notes (skips locked and deleted notes) | Full Disk Access |
+| `imessage` | Messages, **only chats listed in `include_chats`**, last `days` days | Full Disk Access |
+| `whatsapp` | WhatsApp desktop, **only chats listed in `include_chats`** | usually nothing |
+
+App databases are copied to a private temp folder, read, and deleted; the originals are never
+opened for writing. Chats are split into conversation windows, and contact names come from the
+local Contacts database.
+
+```sh
+.venv/bin/hearth sources                    # what's enabled and readable
+.venv/bin/hearth sources chats imessage     # pick chats to opt in
+.venv/bin/hearth sources preview files -n 5 # what would be read (redacted)
+```
 
 ## Privacy model
 
