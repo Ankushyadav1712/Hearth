@@ -36,6 +36,9 @@ def db_path() -> Path:
 DEFAULT_CONFIG = """\
 # Hearth configuration. Everything runs locally unless [llm.cloud] is enabled.
 
+[profile]
+names = []                      # your own name(s), so Hearth never lists you as a contact
+
 [llm.local]
 provider = "ollama"
 model = "qwen3:4b"
@@ -131,7 +134,13 @@ class McpClient:
 
 
 @dataclass
+class Profile:
+    names: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Config:
+    profile: Profile = field(default_factory=Profile)
     local: LocalLLM = field(default_factory=LocalLLM)
     cloud: CloudLLM = field(default_factory=CloudLLM)
     kb_path: str = "~/Hearth Knowledge"
@@ -176,6 +185,7 @@ def parse(raw: dict) -> Config:
     """Build a validated Config from parsed TOML."""
     llm = raw.get("llm", {})
     cfg = Config(
+        profile=_pick(Profile, raw.get("profile", {}), "profile"),
         local=_pick(LocalLLM, llm.get("local", {}), "llm.local"),
         cloud=_pick(CloudLLM, llm.get("cloud", {}), "llm.cloud"),
         kb_path=raw.get("kb", {}).get("path", "~/Hearth Knowledge"),

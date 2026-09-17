@@ -17,7 +17,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Iterable, Protocol
 
 from . import pii
 from .sources.base import Item
@@ -196,13 +196,19 @@ def parse(raw: str) -> Outcome:
     )
 
 
-def triage(item: Item, model: JsonModel, redactor: pii.Redactor) -> Outcome:
+def triage(item: Item, model: JsonModel, redactor: pii.Redactor,
+           self_names: Iterable[str] = ()) -> Outcome:
     if redactor.denied_term(f"{item.title}\n{item.text}") is not None:
         return Outcome(SENSITIVE, reason="deny-term")
 
     outcome = parse(model.chat_json(SYSTEM, user_prompt(item), SCHEMA))
     if outcome.verdict != KEEP:
         return outcome
+
+    mine = {n.casefold() for n in self_names} | {
+        part.casefold() for n in self_names for part in n.split()
+    }
+    outcome.people = [p for p in outcome.people if p.casefold() not in mine]
 
     judged = " ".join([outcome.title, outcome.summary, *outcome.topics])
     if SENSITIVE_PATTERN.search(judged):

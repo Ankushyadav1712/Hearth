@@ -181,6 +181,51 @@ def cmd_items(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_kb(args: argparse.Namespace) -> int:
+    from . import kb
+    from .llm import CloudError, EgressRefused, LocalLLMError, OllamaClient
+
+    cfg = config.load()
+    with Store() as store:
+        if args.action == "status":
+            notes = store.kb_notes(include_deleted=True)
+            live = [n for n in notes if not n["deleted"]]
+            pending = len(store.kept_items(pending_kb=True))
+            print(f"Folder:   {cfg.kb_dir}")
+            print(f"Notes:    {sum(n['kind'] == 'topic' for n in live)} topics, "
+                  f"{sum(n['kind'] == 'person' for n in live)} people")
+            print(f"Deleted:  {len(notes) - len(live)} (never recreated; "
+                  "`hearth kb build --restore` brings them back)")
+            print(f"Pending:  {pending} kept item(s) not yet in the knowledge base")
+            writer = "cloud (redacted, logged)" if cfg.cloud.enabled and "kb" in cfg.cloud.tasks \
+                else f"local ({cfg.local.model})"
+            print(f"Writer:   {writer}")
+            return 0
+
+        if args.action == "open":
+            if not cfg.kb_dir.exists():
+                print("No knowledge base yet. Run `hearth kb build` first.", file=sys.stderr)
+                return 1
+            import subprocess
+            subprocess.run(["open", str(cfg.kb_dir)], check=False)
+            return 0
+
+        try:
+            result = kb.build(cfg, store, OllamaClient(cfg.local), rebuild=args.rebuild,
+                              restore=args.restore, progress=lambda m: print(f"  {m}", flush=True))
+        except (LocalLLMError, EgressRefused, CloudError) as e:
+            print(f"Knowledge base build stopped: {e}", file=sys.stderr)
+            return 1
+    print(f"\n{result.items} item(s) → {len(result.written)} note(s) written, "
+          f"{result.unchanged} unchanged, {result.overviews} overview(s) refreshed.")
+    if result.skipped_user_owned:
+        print(f"Left alone (locked or edited by you): {', '.join(result.skipped_user_owned)}")
+    if result.skipped_deleted:
+        print(f"Not recreated (you deleted them): {len(result.skipped_deleted)} note(s)")
+    print(f"Open it with `hearth kb open` or in Obsidian: {cfg.kb_dir}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -217,6 +262,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-n", "--limit", type=int, default=30)
     s.add_argument("--source", choices=list(config.SOURCE_NAMES))
     s.set_defaults(func=cmd_items)
+
+    s = sub.add_parser("kb", help="build or inspect the Markdown knowledge base")
+    s.add_argument("action", nargs="?", default="build", choices=["build", "status", "open"])
+    s.add_argument("--rebuild", action="store_true",
+                   help="re-render every note and refresh every overview")
+    s.add_argument("--restore", action="store_true",
+                   help="recreate notes you previously deleted")
+    s.set_defaults(func=cmd_kb)
     return p
 
 
