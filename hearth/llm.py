@@ -6,7 +6,8 @@ Cloud access goes through exactly one door, `EgressGuard.complete()`, which:
   3. re-scans the payload and refuses if any identifier or deny-term slipped through,
   4. logs the request to the `egress` table *before* sending, so failed attempts are visible.
 
-The local Ollama client is added in M3.
+Local inference goes through `OllamaClient`, which only ever talks to the configured Ollama
+server (localhost by default) and needs no guard: raw text may be read on-device.
 """
 
 from __future__ import annotations
@@ -29,6 +30,52 @@ API_KEY_ENV = {
     "openai": "OPENAI_API_KEY",
     "openai_compatible": "HEARTH_CLOUD_API_KEY",
 }
+
+
+class LocalLLMError(RuntimeError):
+    """The local model could not be reached or failed; the run should stop, not guess."""
+
+
+class OllamaClient:
+    # One context size for every call: changing num_ctx makes Ollama reload the model.
+    NUM_CTX = 4096
+    TIMEOUT = httpx.Timeout(600.0, connect=5.0)  # first call may load the model (~2 min on 8 GB)
+
+    def __init__(self, cfg: config.LocalLLM, http: httpx.Client | None = None):
+        self.cfg = cfg
+        self.http = http or httpx.Client()
+
+    def chat_json(self, system: str, user: str, schema: dict, max_tokens: int = 512) -> str:
+        """One structured-output chat turn. Returns the raw JSON text the model produced."""
+        body = {
+            "model": self.cfg.model,
+            "stream": False,
+            "think": False,
+            "format": schema,
+            "keep_alive": "10m",
+            "options": {
+                "temperature": 0.1,
+                "num_ctx": self.NUM_CTX,
+                "num_predict": max_tokens,
+            },
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        }
+        url = f"{self.cfg.url.rstrip('/')}/api/chat"
+        try:
+            r = self.http.post(url, json=body, timeout=self.TIMEOUT)
+        except httpx.HTTPError as e:
+            raise LocalLLMError(f"Ollama unreachable at {self.cfg.url}: {type(e).__name__}") from e
+        if r.status_code == 404:
+            raise LocalLLMError(f"model {self.cfg.model!r} not found; run `ollama pull {self.cfg.model}`")
+        if r.status_code >= 400:
+            raise LocalLLMError(f"Ollama returned HTTP {r.status_code}")
+        try:
+            return r.json()["message"]["content"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise LocalLLMError("unexpected Ollama response") from e
 
 
 class EgressRefused(RuntimeError):

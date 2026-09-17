@@ -1,0 +1,172 @@
+import json
+
+import pytest
+
+from hearth import cli, config, pipeline, sources
+from hearth.llm import LocalLLMError
+from hearth.sources.base import Batch, Item
+from hearth.store import Store
+from test_triage import FakeModel, keep
+
+
+class ListSource(sources.Source):
+    def __init__(self, name, items, cursor="c1", error=None):
+        self.name = name
+        self.items = items
+        self.cursor = cursor
+        self.error = error
+        self.seen_cursors = []
+
+    def status(self):
+        return sources.AVAILABLE
+
+    def read(self, cursor):
+        self.seen_cursors.append(cursor)
+        if self.error:
+            raise self.error
+        return Batch(list(self.items), self.cursor)
+
+
+def mk(key, text="text", source="files"):
+    return Item(source, key, "file", key, text, 1_750_000_000)
+
+
+@pytest.fixture
+def store():
+    with Store() as s:
+        yield s
+
+
+def run(store, srcs, model, **kw):
+    return pipeline.ingest(config.load(), store, model, source_map=srcs, **kw)
+
+
+def test_ingest_stores_verdicts_and_advances_cursor(store):
+    src = ListSource("files", [mk("a"), mk("b"), mk("c")])
+    model = FakeModel(keep(title="A"), {"verdict": "junk"}, {"verdict": "sensitive"})
+    result = run(store, {"files": src}, model)
+
+    assert result.status == "ok"
+    assert result.counters["keep"] == 1 and result.counters["junk"] == 1
+    assert result.counters["sensitive"] == 1 and result.counters["files.read"] == 3
+    assert store.get_pointer("files") == "c1"
+    assert [i["title"] for i in store.kept_items()] == ["A"]
+    run_row = store.recent("runs")[0]
+    assert run_row["status"] == "ok" and json.loads(run_row["counters"])["processed"] == 3
+
+
+def test_unchanged_items_are_skipped(store):
+    src = ListSource("files", [mk("a")])
+    run(store, {"files": src}, FakeModel(keep()))
+    model = FakeModel(keep())
+    result = run(store, {"files": src}, model)
+    assert model.calls == [] and result.counters["unchanged"] == 1
+    assert src.seen_cursors == [None, "c1"]
+
+
+def test_changed_item_is_retriaged(store):
+    run(store, {"files": ListSource("files", [mk("a", "v1")])}, FakeModel(keep(summary="v1 s")))
+    run(store, {"files": ListSource("files", [mk("a", "v2")])}, FakeModel(keep(summary="v2 s")))
+    assert [i["summary"] for i in store.kept_items()] == ["v2 s"]
+
+
+def test_limit_stops_without_advancing_cursor(store):
+    src = ListSource("files", [mk("a"), mk("b"), mk("c")])
+    result = run(store, {"files": src}, FakeModel(keep()), limit=2)
+    assert result.stopped_early and result.status == "stopped"
+    assert result.counters["processed"] == 2
+    assert store.get_pointer("files") is None
+
+    result = run(store, {"files": src}, FakeModel(keep()), limit=2)
+    assert result.counters["processed"] == 1 and result.counters["unchanged"] == 2
+    assert store.get_pointer("files") == "c1"
+
+
+def test_model_down_stops_everything(store):
+    files = ListSource("files", [mk("a"), mk("b")])
+    notes = ListSource("notes", [mk("n", source="notes")])
+    model = FakeModel(keep(), LocalLLMError("Ollama unreachable"))
+    result = run(store, {"files": files, "notes": notes}, model)
+    assert result.errors == {"files": "Ollama unreachable"}
+    assert result.status == "partial"
+    assert store.get_pointer("files") is None
+    assert notes.seen_cursors == []
+    assert len(store.kept_items()) == 1
+
+
+def test_unavailable_source_is_skipped(store):
+    broken = ListSource("notes", [], error=sources.SourceUnavailable(sources.NEEDS_FDA))
+    files = ListSource("files", [mk("a")])
+    messages = []
+    result = run(store, {"notes": broken, "files": files}, FakeModel(keep()),
+                 progress=lambda msg, item, out: messages.append(msg))
+    assert "notes" in result.errors and result.counters["keep"] == 1
+    assert result.status == "partial"
+    assert any("skipped" in m for m in messages)
+
+
+def test_only_filter(store):
+    files = ListSource("files", [mk("a")])
+    notes = ListSource("notes", [mk("n", source="notes")])
+    run(store, {"files": files, "notes": notes}, FakeModel(keep()), only=["notes"])
+    assert files.seen_cursors == [] and notes.seen_cursors == [None]
+
+
+def test_none_cursor_is_not_stored(store):
+    run(store, {"files": ListSource("files", [], cursor=None)}, FakeModel(keep()))
+    assert store.get_pointer("files") is None
+
+
+def test_all_failed_status(store):
+    broken = ListSource("notes", [], error=sources.SourceUnavailable(sources.NOT_FOUND))
+    assert run(store, {"notes": broken}, FakeModel(keep())).status == "failed"
+
+
+# --- CLI ------------------------------------------------------------------------------------
+
+@pytest.fixture
+def fake_ollama(monkeypatch):
+    model = FakeModel(keep(title="Lisbon flights", summary="The user booked Lisbon flights.",
+                           topics=["Lisbon Trip"], people=["Sam"]),
+                      {"verdict": "sensitive"})
+    monkeypatch.setattr("hearth.llm.OllamaClient", lambda cfg: model)
+    return model
+
+
+def test_cli_ingest_and_items(hearth_home, fake_ollama, capsys):
+    docs = hearth_home / "Documents"
+    docs.mkdir()
+    (docs / "trip.md").write_text("Flights to Lisbon booked for October with Sam.")
+    (docs / "zz-secret-diagnosis.md").write_text("A medical note that must never be printed.")
+
+    assert cli.main(["ingest"]) == 0
+    out = capsys.readouterr().out
+    assert "+ Lisbon flights" in out
+    assert "(sensitive)" in out and "diagnosis" not in out
+    assert "Kept 1, junk 0, sensitive 1" in out
+
+    assert cli.main(["items"]) == 0
+    out = capsys.readouterr().out
+    assert "1 kept · 0 junk · 1 sensitive" in out
+    assert "Lisbon flights  #Lisbon Trip" in out and "people: Sam" in out
+
+    assert cli.main(["items", "--source", "notes"]) == 0
+    assert "Lisbon" not in capsys.readouterr().out
+
+
+def test_cli_ingest_reports_model_down(hearth_home, monkeypatch, capsys):
+    (hearth_home / "Documents").mkdir()
+    (hearth_home / "Documents" / "a.md").write_text("Some document with enough text.")
+    monkeypatch.setattr("hearth.llm.OllamaClient",
+                        lambda cfg: FakeModel(LocalLLMError("Ollama unreachable at x")))
+    assert cli.main(["ingest", "--limit", "5"]) == 1
+    assert "Ollama unreachable" in capsys.readouterr().err
+
+
+def test_cli_ingest_limit_message(hearth_home, fake_ollama, capsys):
+    docs = hearth_home / "Documents"
+    docs.mkdir()
+    for n in range(3):
+        (docs / f"d{n}.md").write_text(f"Document number {n} with enough text in it.")
+    assert cli.main(["ingest", "--limit", "1"]) == 0
+    assert "Stopped at --limit 1" in capsys.readouterr().out
