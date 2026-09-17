@@ -1,0 +1,328 @@
+"""SQLite state store (~/.hearth/state.db, mode 0600).
+
+Holds only derived, redacted data: summaries, cards, and logs. Raw source content is never
+written here, and items judged sensitive store no text at all.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from . import config
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+    id            INTEGER PRIMARY KEY,
+    source        TEXT NOT NULL,
+    source_key    TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    verdict       TEXT NOT NULL CHECK (verdict IN ('keep', 'junk', 'sensitive')),
+    title         TEXT,
+    summary       TEXT,
+    topics        TEXT NOT NULL DEFAULT '[]',
+    people        TEXT NOT NULL DEFAULT '[]',
+    ts            REAL,
+    processed_at  REAL NOT NULL,
+    in_kb         INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (source, source_key)
+);
+CREATE INDEX IF NOT EXISTS items_verdict_ts ON items (verdict, ts);
+
+CREATE TABLE IF NOT EXISTS pointers (
+    source  TEXT PRIMARY KEY,
+    cursor  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cards (
+    id           INTEGER PRIMARY KEY,
+    created_at   REAL NOT NULL,
+    expires_at   REAL,
+    title        TEXT NOT NULL,
+    why          TEXT NOT NULL,
+    sources      TEXT NOT NULL DEFAULT '[]',
+    action_type  TEXT NOT NULL,
+    params       TEXT NOT NULL DEFAULT '{}',
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'approved', 'done', 'dismissed', 'failed', 'expired')),
+    result       TEXT,
+    fingerprint  TEXT UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id           INTEGER PRIMARY KEY,
+    ts           REAL NOT NULL,
+    card_id      INTEGER,
+    action_type  TEXT NOT NULL,
+    params       TEXT NOT NULL,
+    outcome      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS egress (
+    id                INTEGER PRIMARY KEY,
+    ts                REAL NOT NULL,
+    provider          TEXT NOT NULL,
+    task              TEXT NOT NULL,
+    bytes             INTEGER NOT NULL,
+    redacted_preview  TEXT NOT NULL,
+    sha256            TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_access (
+    id      INTEGER PRIMARY KEY,
+    ts      REAL NOT NULL,
+    client  TEXT NOT NULL,
+    tool    TEXT NOT NULL,
+    paths   TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id          INTEGER PRIMARY KEY,
+    started_at  REAL NOT NULL,
+    finished_at REAL,
+    status      TEXT NOT NULL DEFAULT 'running',
+    counters    TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
+
+class Store:
+    def __init__(self, path: Path | None = None):
+        self.path = path or config.db_path()
+        config.ensure_private_dir(self.path.parent)
+        new = not self.path.exists()
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        if new:
+            os.chmod(self.path, config.FILE_MODE)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"state.db schema v{version} is newer than this Hearth (v{SCHEMA_VERSION})"
+            )
+        if version < SCHEMA_VERSION:
+            with self.tx():
+                self.conn.executescript(SCHEMA)
+                self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        try:
+            yield self.conn
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    # --- pointers -------------------------------------------------------------------------
+
+    def get_pointer(self, source: str) -> str | None:
+        row = self.conn.execute("SELECT cursor FROM pointers WHERE source=?", (source,)).fetchone()
+        return row["cursor"] if row else None
+
+    def set_pointer(self, source: str, cursor: str) -> None:
+        with self.tx():
+            self.conn.execute(
+                "INSERT INTO pointers (source, cursor) VALUES (?, ?) "
+                "ON CONFLICT(source) DO UPDATE SET cursor=excluded.cursor",
+                (source, cursor),
+            )
+
+    # --- items ----------------------------------------------------------------------------
+
+    def seen_hash(self, source: str, source_key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT content_hash FROM items WHERE source=? AND source_key=?", (source, source_key)
+        ).fetchone()
+        return row["content_hash"] if row else None
+
+    def upsert_item(
+        self,
+        *,
+        source: str,
+        source_key: str,
+        content_hash: str,
+        verdict: str,
+        title: str | None = None,
+        summary: str | None = None,
+        topics: list[str] | None = None,
+        people: list[str] | None = None,
+        ts: float | None = None,
+    ) -> None:
+        # Invariant: sensitive and junk items keep no text, only their key and hash so they
+        # aren't re-processed.
+        if verdict != "keep":
+            title = summary = None
+            topics = people = []
+        with self.tx():
+            self.conn.execute(
+                """INSERT INTO items
+                   (source, source_key, content_hash, verdict, title, summary, topics, people,
+                    ts, processed_at, in_kb)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                   ON CONFLICT(source, source_key) DO UPDATE SET
+                     content_hash=excluded.content_hash, verdict=excluded.verdict,
+                     title=excluded.title, summary=excluded.summary, topics=excluded.topics,
+                     people=excluded.people, ts=excluded.ts,
+                     processed_at=excluded.processed_at, in_kb=0""",
+                (
+                    source, source_key, content_hash, verdict, title, summary,
+                    json.dumps(topics or []), json.dumps(people or []), ts, time.time(),
+                ),
+            )
+
+    def kept_items(self, *, since: float | None = None, pending_kb: bool = False) -> list[dict]:
+        sql = "SELECT * FROM items WHERE verdict='keep'"
+        args: list[Any] = []
+        if since is not None:
+            sql += " AND COALESCE(ts, processed_at) >= ?"
+            args.append(since)
+        if pending_kb:
+            sql += " AND in_kb=0"
+        sql += " ORDER BY COALESCE(ts, processed_at)"
+        return [_item(r) for r in self.conn.execute(sql, args)]
+
+    def mark_in_kb(self, ids: list[int]) -> None:
+        with self.tx():
+            self.conn.executemany("UPDATE items SET in_kb=1 WHERE id=?", [(i,) for i in ids])
+
+    def verdict_counts(self) -> dict[str, int]:
+        rows = self.conn.execute("SELECT verdict, COUNT(*) n FROM items GROUP BY verdict")
+        return {r["verdict"]: r["n"] for r in rows}
+
+    # --- cards ----------------------------------------------------------------------------
+
+    def add_card(
+        self,
+        *,
+        title: str,
+        why: str,
+        action_type: str,
+        params: dict,
+        sources: list[str],
+        fingerprint: str,
+        expires_at: float | None = None,
+    ) -> int | None:
+        """Insert a pending card; returns None if an identical card already exists."""
+        with self.tx():
+            cur = self.conn.execute(
+                """INSERT OR IGNORE INTO cards
+                   (created_at, expires_at, title, why, sources, action_type, params, fingerprint)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (time.time(), expires_at, title, why, json.dumps(sources), action_type,
+                 json.dumps(params), fingerprint),
+            )
+        return cur.lastrowid if cur.rowcount else None
+
+    def get_card(self, card_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
+        return _card(row) if row else None
+
+    def list_cards(self, status: str | None = "pending") -> list[dict]:
+        now = time.time()
+        with self.tx():
+            self.conn.execute(
+                "UPDATE cards SET status='expired' "
+                "WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < ?",
+                (now,),
+            )
+        if status:
+            rows = self.conn.execute(
+                "SELECT * FROM cards WHERE status=? ORDER BY created_at DESC", (status,)
+            )
+        else:
+            rows = self.conn.execute("SELECT * FROM cards ORDER BY created_at DESC")
+        return [_card(r) for r in rows]
+
+    def set_card_status(self, card_id: int, status: str, result: str | None = None) -> None:
+        with self.tx():
+            self.conn.execute(
+                "UPDATE cards SET status=?, result=COALESCE(?, result) WHERE id=?",
+                (status, result, card_id),
+            )
+
+    def update_card_params(self, card_id: int, params: dict) -> None:
+        with self.tx():
+            self.conn.execute(
+                "UPDATE cards SET params=? WHERE id=? AND status='pending'",
+                (json.dumps(params), card_id),
+            )
+
+    # --- logs -----------------------------------------------------------------------------
+
+    def log_audit(self, card_id: int | None, action_type: str, params: dict, outcome: str) -> None:
+        with self.tx():
+            self.conn.execute(
+                "INSERT INTO audit (ts, card_id, action_type, params, outcome) VALUES (?,?,?,?,?)",
+                (time.time(), card_id, action_type, json.dumps(params), outcome),
+            )
+
+    def log_egress(self, provider: str, task: str, nbytes: int, preview: str, sha256: str) -> None:
+        with self.tx():
+            self.conn.execute(
+                "INSERT INTO egress (ts, provider, task, bytes, redacted_preview, sha256) "
+                "VALUES (?,?,?,?,?,?)",
+                (time.time(), provider, task, nbytes, preview, sha256),
+            )
+
+    def log_mcp(self, client: str, tool: str, paths: list[str]) -> None:
+        with self.tx():
+            self.conn.execute(
+                "INSERT INTO mcp_access (ts, client, tool, paths) VALUES (?,?,?,?)",
+                (time.time(), client, tool, json.dumps(paths)),
+            )
+
+    def recent(self, table: str, limit: int = 100) -> list[dict]:
+        if table not in ("audit", "egress", "mcp_access", "runs"):
+            raise ValueError(f"not a log table: {table}")
+        rows = self.conn.execute(f"SELECT * FROM {table} ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
+
+    # --- runs -----------------------------------------------------------------------------
+
+    def start_run(self) -> int:
+        with self.tx():
+            cur = self.conn.execute("INSERT INTO runs (started_at) VALUES (?)", (time.time(),))
+        return cur.lastrowid
+
+    def finish_run(self, run_id: int, status: str, counters: dict) -> None:
+        with self.tx():
+            self.conn.execute(
+                "UPDATE runs SET finished_at=?, status=?, counters=? WHERE id=?",
+                (time.time(), status, json.dumps(counters), run_id),
+            )
+
+
+def _item(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["topics"] = json.loads(d["topics"])
+    d["people"] = json.loads(d["people"])
+    return d
+
+
+def _card(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["sources"] = json.loads(d["sources"])
+    d["params"] = json.loads(d["params"])
+    return d

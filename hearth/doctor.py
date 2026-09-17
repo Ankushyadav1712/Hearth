@@ -1,0 +1,162 @@
+"""`hearth doctor`: read-only health checks. Never changes system settings."""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from . import config
+
+OK, WARN, FAIL = "ok", "warn", "fail"
+
+MIN_FREE_GB = 5.0  # room for the default ~2.5 GB model plus working space
+
+
+@dataclass
+class Check:
+    name: str
+    status: str
+    detail: str
+    fix: str = ""
+
+
+def check_python() -> Check:
+    v = sys.version_info
+    if v >= (3, 11):
+        return Check("Python", OK, platform.python_version())
+    return Check("Python", FAIL, platform.python_version(), "Hearth needs Python 3.11+.")
+
+
+def check_platform() -> Check:
+    if sys.platform != "darwin":
+        return Check("Platform", WARN, sys.platform,
+                     "Only the files source works outside macOS.")
+    arch = platform.machine()
+    status = OK if arch == "arm64" else WARN
+    fix = "" if status == OK else "Apple Silicon is strongly recommended for local models."
+    return Check("Platform", status, f"macOS {platform.mac_ver()[0]} ({arch})", fix)
+
+
+def check_data_dir() -> Check:
+    d = config.data_dir()
+    if not d.exists():
+        return Check("Data dir", FAIL, f"{d} missing", "Run `hearth init`.")
+    mode = stat.S_IMODE(d.stat().st_mode)
+    if mode & 0o077:
+        return Check("Data dir", WARN, f"{d} is mode {oct(mode)}", f"chmod 700 {d}")
+    return Check("Data dir", OK, f"{d} (private)")
+
+
+def check_config() -> tuple[Check, config.Config | None]:
+    path = config.config_path()
+    if not path.exists():
+        return Check("Config", WARN, "not found, using defaults", "Run `hearth init`."), config.load()
+    try:
+        cfg = config.load(path)
+    except config.ConfigError as e:
+        return Check("Config", FAIL, str(e), f"Edit {path}."), None
+    enabled = [n for n in config.SOURCE_NAMES if cfg.source(n).enabled]
+    cloud = "cloud ON for " + ", ".join(cfg.cloud.tasks) if cfg.cloud.enabled else "cloud off"
+    return Check("Config", OK, f"sources: {', '.join(enabled) or 'none'}; {cloud}"), cfg
+
+
+def check_ollama(cfg: config.Config, client: httpx.Client | None = None) -> list[Check]:
+    client = client or httpx.Client(timeout=3)
+    url = cfg.local.url.rstrip("/")
+    try:
+        r = client.get(f"{url}/api/tags")
+        r.raise_for_status()
+        models = [m.get("name", "") for m in r.json().get("models", [])]
+    except (httpx.HTTPError, ValueError):
+        installed = shutil.which("ollama") is not None
+        fix = ("Start it with `ollama serve` (or open the Ollama app)." if installed
+               else "Install with `brew install ollama`, then `ollama serve`.")
+        return [Check("Ollama", FAIL, f"not reachable at {url}", fix)]
+
+    checks = [Check("Ollama", OK, f"running at {url}")]
+    wanted = cfg.local.model
+    names = set(models) | {m.removesuffix(":latest") for m in models}
+    if wanted in names:
+        checks.append(Check("Local model", OK, wanted))
+    else:
+        checks.append(Check("Local model", FAIL, f"{wanted} not pulled",
+                            f"Run `ollama pull {wanted}`."))
+    return checks
+
+
+def check_disk(path: Path | None = None) -> Check:
+    usage = shutil.disk_usage(path or config.home_dir())
+    free_gb = usage.free / 1e9
+    detail = f"{free_gb:.1f} GB free"
+    if free_gb < MIN_FREE_GB:
+        return Check("Disk", WARN, detail,
+                     f"Free at least {MIN_FREE_GB:.0f} GB for the local model and data.")
+    return Check("Disk", OK, detail)
+
+
+# Reading this directory requires Full Disk Access; it exists on every Mac.
+FDA_PROBE = "Library/Application Support/com.apple.TCC"
+
+
+def check_full_disk_access(cfg: config.Config, home: Path | None = None) -> Check:
+    needs = [n for n in ("notes", "imessage", "whatsapp") if cfg.source(n).enabled]
+    probe = (home or config.home_dir()) / FDA_PROBE
+    try:
+        os.listdir(probe)
+        granted = True
+    except PermissionError:
+        granted = False
+    except FileNotFoundError:
+        return Check("Full Disk Access", WARN, "could not determine (probe path missing)")
+
+    if granted:
+        return Check("Full Disk Access", OK, "granted")
+    if not needs:
+        return Check("Full Disk Access", OK,
+                     "not granted (not needed: no Notes/iMessage/WhatsApp sources enabled)")
+    return Check(
+        "Full Disk Access", FAIL,
+        f"not granted, but needed for: {', '.join(needs)}",
+        "System Settings → Privacy & Security → Full Disk Access → enable the app running "
+        "Hearth (e.g. Terminal or VS Code), then restart it. Hearth never changes this for you.",
+    )
+
+
+def check_power() -> Check:
+    if sys.platform != "darwin":
+        return Check("Power", OK, "n/a")
+    try:
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return Check("Power", WARN, "could not read power state")
+    source = "AC power" if "AC Power" in out else "battery"
+    return Check("Power", OK, f"on {source} (nightly runs require AC by default)")
+
+
+def check_kb_dir(cfg: config.Config) -> Check:
+    kb = cfg.kb_dir
+    if kb.exists():
+        writable = os.access(kb, os.W_OK)
+        return Check("Knowledge base", OK if writable else FAIL, str(kb),
+                     "" if writable else f"Make {kb} writable.")
+    return Check("Knowledge base", OK, f"{kb} (will be created on first build)")
+
+
+def run_all() -> list[Check]:
+    checks = [check_python(), check_platform(), check_data_dir()]
+    cfg_check, cfg = check_config()
+    checks.append(cfg_check)
+    if cfg is None:
+        return checks
+    checks += check_ollama(cfg)
+    checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_kb_dir(cfg)]
+    return checks
