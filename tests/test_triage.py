@@ -188,3 +188,20 @@ def test_self_names_are_not_people():
     model = FakeModel(keep(people=["Ankush", "Ankush Yadav", "Sam", "Priya Yadav"]))
     out = triage.triage(item(), model, R, self_names=["Ankush Yadav"])
     assert out.people == ["Sam", "Priya Yadav"]
+
+
+@pytest.mark.parametrize("summary, text, expected", [
+    ("Luis starts on October 20, 2026.", "Luis starts Oct 20", "Luis starts on October 20."),
+    ("Due October 5, 2026, and Nov 1 2026.", "due oct 5", "Due October 5, and Nov 1."),
+    ("Starts November 3, 2026.", "starting November 3, 2026", "Starts November 3, 2026."),
+    ("Founded in 1999 by Sam.", "founded 1999", "Founded in 1999 by Sam."),
+    ("Invoice 2026-10-01 is due.", "invoice", "Invoice 2026-10-01 is due."),
+])
+def test_invented_years_are_removed(summary, text, expected):
+    assert triage.strip_invented_years(summary, text) == expected
+
+
+def test_triage_applies_year_check():
+    model = FakeModel(keep(summary="Dinner on Friday, October 3, 2026."))
+    out = triage.triage(item("Sam: dinner Friday Oct 3?"), model, R)
+    assert out.summary == "Dinner on Friday, October 3."
