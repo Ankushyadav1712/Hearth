@@ -1,0 +1,403 @@
+"""The action sandbox: the only things Hearth can ever do, and how they are checked.
+
+Design rules, all enforced here rather than in a prompt:
+  * A model may only name an action from ACTIONS and supply parameters. It never supplies
+    commands, scripts, paths outside the knowledge base, or shell strings.
+  * Parameters are validated against a declared schema before anything runs; anything unknown,
+    malformed or out of range is rejected.
+  * AppleScript receives user/model text only as `argv` arguments, never by string
+    interpolation, so text cannot become code.
+  * Every action is draft-only: it can create a reminder, a calendar event, a Mail draft, a
+    note, open a link or copy text. Nothing is ever sent, paid, deleted or overwritten.
+  * Actions run only when the user fires a card, one at a time, and are written to the audit
+    log.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from . import config
+
+TIMEOUT = 30
+MAX_TEXT = 4000
+MAX_LIST = 10
+
+
+class ActionError(ValueError):
+    """Invalid parameters, or an action that could not be carried out."""
+
+
+# --- parameter schema -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Field:
+    name: str
+    kind: str                    # text | lines | email_list | url | datetime | filename | number
+    required: bool = False
+    max_len: int = 200
+    help: str = ""
+
+
+def _text(value, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise ActionError("expected text")
+    cleaned = value.replace("\r", "").strip()
+    cleaned = "".join(c for c in cleaned if c == "\n" or c >= " ")
+    if not cleaned:
+        raise ActionError("empty value")
+    if len(cleaned) > max_len:
+        raise ActionError(f"longer than {max_len} characters")
+    return cleaned
+
+
+EMAIL_RE = re.compile(r"\A[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\Z")
+DATETIME_RE = re.compile(r"\A(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?\Z")
+
+
+def parse_datetime(value: str) -> tuple[int, int, int, int, int]:
+    m = DATETIME_RE.match(value.strip() if isinstance(value, str) else "")
+    if not m:
+        raise ActionError("expected a date like 2026-10-05 or 2026-10-05 19:30")
+    y, mo, d = int(m[1]), int(m[2]), int(m[3])
+    hh, mm = int(m[4] or 9), int(m[5] or 0)
+    try:
+        time.struct_time((y, mo, d, hh, mm, 0, 0, 1, -1))
+        if not (1 <= mo <= 12 and 1 <= d <= 31 and hh < 24 and mm < 60):
+            raise ValueError
+    except ValueError as e:
+        raise ActionError("not a real date") from e
+    return y, mo, d, hh, mm
+
+
+def _validate_field(f: Field, value):
+    if f.kind == "text":
+        return _text(value, f.max_len)
+    if f.kind == "lines":
+        return _text(value, max(f.max_len, MAX_TEXT))
+    if f.kind == "email_list":
+        values = value if isinstance(value, list) else [value]
+        if not values or len(values) > MAX_LIST:
+            raise ActionError(f"expected 1-{MAX_LIST} addresses")
+        out = []
+        for v in values:
+            address = _text(v, 254)
+            if not EMAIL_RE.match(address):
+                raise ActionError(f"not an email address: {address[:40]}")
+            out.append(address)
+        return out
+    if f.kind == "url":
+        url = _text(value, 2000)
+        if not url.lower().startswith("https://"):
+            raise ActionError("only https:// links are allowed")
+        if re.search(r"[\s<>\"']", url):
+            raise ActionError("link contains invalid characters")
+        return url
+    if f.kind == "datetime":
+        parse_datetime(value)
+        return value.strip()
+    if f.kind == "number":
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise ActionError("expected a whole number") from None
+        if not 1 <= number <= 1440:
+            raise ActionError("expected a number of minutes between 1 and 1440")
+        return str(number)
+    if f.kind == "filename":
+        name = _text(value, 80)
+        if name != Path(name).name or name.startswith(".") or "/" in name or "\\" in name:
+            raise ActionError("must be a plain file name")
+        return name if name.endswith(".md") else f"{name}.md"
+    raise ActionError(f"unknown field kind {f.kind}")  # pragma: no cover - programming error
+
+
+# --- actions --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Action:
+    name: str
+    summary: str
+    fields: tuple[Field, ...]
+    run: Callable[["Runner", dict], str]
+    preview: Callable[[dict], list[str]]
+
+    def validate(self, params) -> dict:
+        if not isinstance(params, dict):
+            raise ActionError("parameters must be an object")
+        known = {f.name for f in self.fields}
+        unknown = set(params) - known
+        if unknown:
+            raise ActionError(f"unknown parameter(s): {', '.join(sorted(unknown))}")
+        cleaned = {}
+        for f in self.fields:
+            if f.name not in params or params[f.name] in (None, "", []):
+                if f.required:
+                    raise ActionError(f"missing {f.name}")
+                continue
+            try:
+                cleaned[f.name] = _validate_field(f, params[f.name])
+            except ActionError as e:
+                raise ActionError(f"{f.name}: {e}") from e
+        return cleaned
+
+
+class Runner:
+    """Runs the side effects. Injectable so tests never touch real apps."""
+
+    def __init__(self, kb_dir: Path | None = None, dry_run: bool = False):
+        self.kb_dir = kb_dir
+        self.dry_run = dry_run
+
+    def osascript(self, script: str, args: list[str]) -> str:
+        if self.dry_run:
+            return "dry run: not executed"
+        try:
+            proc = subprocess.run(["/usr/bin/osascript", "-", *args], input=script,
+                                  capture_output=True, text=True, timeout=TIMEOUT)
+        except FileNotFoundError as e:  # pragma: no cover - macOS only
+            raise ActionError("osascript not available (macOS only)") from e
+        except subprocess.TimeoutExpired as e:
+            raise ActionError("the app did not respond") from e
+        if proc.returncode != 0:
+            raise ActionError(_apple_error(proc.stderr))
+        return proc.stdout.strip()
+
+    def open_url(self, url: str) -> str:
+        if self.dry_run:
+            return "dry run: not opened"
+        subprocess.run(["/usr/bin/open", url], check=False, timeout=TIMEOUT)
+        return "opened in your browser"
+
+    def clipboard(self, text: str) -> str:
+        if self.dry_run:
+            return "dry run: not copied"
+        subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, check=False, timeout=TIMEOUT)
+        return "copied to the clipboard"
+
+    def write_note(self, name: str, body: str) -> str:
+        root = (self.kb_dir or config.load().kb_dir) / "Drafts"
+        path = root / name
+        if path.resolve().parent != root.resolve():
+            raise ActionError("note path escapes the Drafts folder")
+        if self.dry_run:
+            return f"dry run: would write {path}"
+        root.mkdir(parents=True, exist_ok=True)
+        if path.exists():  # never overwrite
+            path = root / f"{path.stem} ({int(time.time())}).md"
+        path.write_text(body)
+        path.chmod(config.FILE_MODE)
+        return f"saved {path}"
+
+
+def _apple_error(stderr: str) -> str:
+    text = " ".join(stderr.split())
+    if "-1743" in text or "not allowed" in text.lower():
+        return ("macOS blocked this. Allow your terminal to control the app in System Settings "
+                "→ Privacy & Security → Automation, then try again.")
+    return text[:200] or "the app reported an error"
+
+
+REMINDER_SCRIPT = """
+on run argv
+    set theTitle to item 1 of argv
+    set theNotes to item 2 of argv
+    set hasDue to item 3 of argv
+    tell application "Reminders"
+        set newReminder to make new reminder with properties {name:theTitle}
+        if theNotes is not "" then set body of newReminder to theNotes
+        if hasDue is "1" then
+            set theDate to current date
+            set year of theDate to (item 4 of argv as integer)
+            set month of theDate to (item 5 of argv as integer)
+            set day of theDate to (item 6 of argv as integer)
+            set hours of theDate to (item 7 of argv as integer)
+            set minutes of theDate to (item 8 of argv as integer)
+            set seconds of theDate to 0
+            set due date of newReminder to theDate
+        end if
+    end tell
+    return "created"
+end run
+"""
+
+EVENT_SCRIPT = """
+on run argv
+    set theTitle to item 1 of argv
+    set theNotes to item 2 of argv
+    set startDate to current date
+    set year of startDate to (item 3 of argv as integer)
+    set month of startDate to (item 4 of argv as integer)
+    set day of startDate to (item 5 of argv as integer)
+    set hours of startDate to (item 6 of argv as integer)
+    set minutes of startDate to (item 7 of argv as integer)
+    set seconds of startDate to 0
+    set endDate to startDate + (item 8 of argv as integer) * minutes
+    tell application "Calendar"
+        set theCalendar to missing value
+        repeat with c in calendars
+            try
+                if writable of c then
+                    set theCalendar to c
+                    exit repeat
+                end if
+            end try
+        end repeat
+        if theCalendar is missing value then set theCalendar to calendar 1
+        tell theCalendar
+            set newEvent to make new event with properties {summary:theTitle, start date:startDate, end date:endDate}
+            if theNotes is not "" then set description of newEvent to theNotes
+        end tell
+    end tell
+    return "created"
+end run
+"""
+
+MAIL_DRAFT_SCRIPT = """
+on run argv
+    set theSubject to item 1 of argv
+    set theBody to item 2 of argv
+    tell application "Mail"
+        set draft to make new outgoing message with properties {subject:theSubject, content:theBody, visible:true}
+        repeat with i from 3 to (count of argv)
+            tell draft to make new to recipient at end of to recipients with properties {address:(item i of argv)}
+        end repeat
+        activate
+    end tell
+    return "draft opened"
+end run
+"""
+
+
+def _run_reminder(runner: Runner, p: dict) -> str:
+    due = p.get("due")
+    parts = [str(x) for x in parse_datetime(due)] if due else ["0", "0", "0", "0", "0"]
+    runner.osascript(REMINDER_SCRIPT,
+                     [p["title"], p.get("notes", ""), "1" if due else "0", *parts])
+    return "reminder created in Reminders"
+
+
+def _run_event(runner: Runner, p: dict) -> str:
+    y, mo, d, hh, mm = parse_datetime(p["start"])
+    runner.osascript(EVENT_SCRIPT, [p["title"], p.get("notes", ""), str(y), str(mo), str(d),
+                                    str(hh), str(mm), str(p.get("minutes", "60"))])
+    return "event created in Calendar (check it before it matters)"
+
+
+def _run_email_draft(runner: Runner, p: dict) -> str:
+    runner.osascript(MAIL_DRAFT_SCRIPT, [p["subject"], p["body"], *p["to"]])
+    return "draft opened in Mail — nothing was sent"
+
+
+def _run_note(runner: Runner, p: dict) -> str:
+    from .kb import safe_filename
+
+    body = f"# {p['title']}\n\n{p['body']}\n"
+    return runner.write_note(f"{safe_filename(p['title'])}.md", body)
+
+
+def _run_open_url(runner: Runner, p: dict) -> str:
+    return runner.open_url(p["url"])
+
+
+def _run_clipboard(runner: Runner, p: dict) -> str:
+    return runner.clipboard(p["text"])
+
+
+def _lines(*pairs) -> list[str]:
+    return [f"{label}: {value}" for label, value in pairs if value]
+
+
+ACTIONS: dict[str, Action] = {
+    a.name: a for a in [
+        Action(
+            "create_reminder", "Add a reminder to Reminders",
+            (Field("title", "text", True, 200), Field("notes", "lines", max_len=1000),
+             Field("due", "datetime", help="2026-10-05 or 2026-10-05 19:30")),
+            _run_reminder,
+            lambda p: _lines(("Reminder", p.get("title")), ("Due", p.get("due")),
+                             ("Notes", p.get("notes"))),
+        ),
+        Action(
+            "create_calendar_event", "Add an event to Calendar",
+            (Field("title", "text", True, 200), Field("start", "datetime", True),
+             Field("minutes", "number", help="length in minutes, default 60"),
+             Field("notes", "lines", max_len=1000)),
+            _run_event,
+            lambda p: _lines(("Event", p.get("title")), ("Starts", p.get("start")),
+                             ("Minutes", p.get("minutes", "60")), ("Notes", p.get("notes"))),
+        ),
+        Action(
+            "draft_email", "Open a draft in Mail (never sends it)",
+            (Field("to", "email_list", True), Field("subject", "text", True, 200),
+             Field("body", "lines", True, MAX_TEXT)),
+            _run_email_draft,
+            lambda p: _lines(("To", ", ".join(p.get("to", []))), ("Subject", p.get("subject")),
+                             ("Body", p.get("body"))),
+        ),
+        Action(
+            "create_note", "Save a note in your knowledge base (Drafts folder)",
+            (Field("title", "text", True, 80), Field("body", "lines", True, MAX_TEXT)),
+            _run_note,
+            lambda p: _lines(("Note", p.get("title")), ("Body", p.get("body"))),
+        ),
+        Action(
+            "open_url", "Open a link in your browser",
+            (Field("url", "url", True),),
+            _run_open_url,
+            lambda p: _lines(("Open", p.get("url"))),
+        ),
+        Action(
+            "copy_to_clipboard", "Copy text to the clipboard",
+            (Field("text", "lines", True, MAX_TEXT),),
+            _run_clipboard,
+            lambda p: _lines(("Copy", p.get("text"))),
+        ),
+    ]
+}
+
+NAMES = tuple(ACTIONS)
+
+
+def get(name: str) -> Action:
+    try:
+        return ACTIONS[name]
+    except (KeyError, TypeError):
+        raise ActionError(f"unknown action: {str(name)[:40]}") from None
+
+
+def validate(name: str, params) -> dict:
+    return get(name).validate(params)
+
+
+def preview(name: str, params: dict) -> list[str]:
+    return get(name).preview(params)
+
+
+def describe_all() -> str:
+    """The action catalogue, as shown to a model."""
+    out = []
+    for a in ACTIONS.values():
+        fields = ", ".join(
+            f"{f.name}{'*' if f.required else ''}" + (f" ({f.help})" if f.help else "")
+            for f in a.fields
+        )
+        out.append(f"- {a.name}: {a.summary}. Parameters: {fields}")
+    return "\n".join(out)
+
+
+def run(name: str, params: dict, runner: Runner | None = None) -> str:
+    """Validate once more, then carry out the action. Called only after the user fires a card."""
+    action = get(name)
+    clean = action.validate(params)
+    runner = runner or Runner()
+    result = action.run(runner, clean)
+    # A dry run must never claim something happened.
+    return f"dry run — nothing was changed ({action.summary.lower()})" if runner.dry_run else result

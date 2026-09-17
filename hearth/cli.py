@@ -226,6 +226,128 @@ def cmd_kb(args: argparse.Namespace) -> int:
     return 0
 
 
+def _show_card(card: dict, detail: bool = False) -> None:
+    from . import actions
+
+    print(f"[{card['id']}] {card['title']}")
+    print(f"      why: {card['why']}")
+    print(f"      action: {card['action_type']}")
+    for line in actions.preview(card["action_type"], card["params"]):
+        label, _, value = line.partition(": ")
+        value = value if detail or len(value) <= 160 else value[:157] + "..."
+        print(f"        {label}: {value}")
+    if detail and card["sources"]:
+        print(f"      from: {', '.join(card['sources'])}")
+    if card["result"]:
+        print(f"      result: {card['result']}")
+
+
+def cmd_cards(args: argparse.Namespace) -> int:
+    from . import actions, cards
+    from .llm import CloudError, EgressRefused, LocalLLMError, OllamaClient
+
+    cfg = config.load()
+    with Store() as store:
+        if args.action == "make":
+            print("Looking for things worth doing...", flush=True)
+            try:
+                result = cards.make(cfg, store, OllamaClient(cfg.local), days=args.days)
+            except (LocalLLMError, EgressRefused, CloudError) as e:
+                print(f"Could not prepare cards: {e}", file=sys.stderr)
+                return 1
+            print(f"Read {result.considered} recent item(s) via the {result.where} model. "
+                  f"{len(result.created)} new card(s), {result.duplicates} already suggested.")
+            for reason in result.dropped:
+                print(f"  dropped: {reason}")
+            if result.created:
+                print()
+                for card_id in result.created:
+                    _show_card(store.get_card(card_id))
+            return 0
+
+        if args.action in ("show", "fire", "dismiss", "edit") and not args.id:
+            print(f"Which card? Try `hearth cards` then `hearth cards {args.action} <id>`.",
+                  file=sys.stderr)
+            return 2
+
+        if args.action == "list":
+            pending = store.list_cards("pending")
+            if not pending:
+                print("No cards waiting. Run `hearth cards make` after `hearth ingest`.")
+                return 0
+            print(f"{len(pending)} card(s) waiting. Nothing runs until you fire it.\n")
+            for card in pending:
+                _show_card(card)
+                print()
+            print("Fire one with `hearth cards fire <id>`, change it with "
+                  "`hearth cards edit <id> --set key=value`, or drop it with "
+                  "`hearth cards dismiss <id>`.")
+            return 0
+
+        card = store.get_card(args.id)
+        if card is None:
+            print(f"No card {args.id}.", file=sys.stderr)
+            return 2
+
+        if args.action == "show":
+            _show_card(card, detail=True)
+            return 0
+
+        if args.action == "dismiss":
+            cards.dismiss(store, args.id)
+            print(f"Dismissed card {args.id}.")
+            return 0
+
+        if args.action == "edit":
+            changes = {}
+            for pair in args.set or []:
+                key, sep, value = pair.partition("=")
+                if not sep:
+                    print(f"Use --set key=value (got {pair!r}).", file=sys.stderr)
+                    return 2
+                changes[key.strip()] = value.strip()
+            try:
+                cards.edit(store, args.id, changes)
+            except (actions.ActionError, cards.NotFireable) as e:
+                print(f"Cannot change card {args.id}: {e}", file=sys.stderr)
+                return 1
+            _show_card(store.get_card(args.id), detail=True)
+            return 0
+
+        # fire
+        _show_card(card, detail=True)
+        if not args.yes:
+            try:
+                answer = input("\nRun this now? [y/N] ").strip().lower()
+            except EOFError:
+                answer = ""
+            if answer not in ("y", "yes"):
+                print("Left it alone.")
+                return 0
+        runner = actions.Runner(kb_dir=cfg.kb_dir, dry_run=args.dry_run)
+        try:
+            result = cards.fire(store, args.id, runner)
+        except (actions.ActionError, cards.NotFireable) as e:
+            print(f"Did not run: {e}", file=sys.stderr)
+            return 1
+        print(f"Done: {result}")
+        return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    with Store() as store:
+        rows = store.recent("audit", args.limit)
+    if not rows:
+        print("No actions have run.")
+        return 0
+    for r in rows:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"]))
+        print(f"{when}  card {r['card_id']}  {r['action_type']}  {r['outcome']}")
+        if args.verbose:
+            print(f"    {r['params']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -270,6 +392,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--restore", action="store_true",
                    help="recreate notes you previously deleted")
     s.set_defaults(func=cmd_kb)
+
+    s = sub.add_parser("cards", help="proactive suggestions you approve one by one")
+    s.add_argument("action", nargs="?", default="list",
+                   choices=["list", "make", "show", "fire", "dismiss", "edit"])
+    s.add_argument("id", nargs="?", type=int)
+    s.add_argument("--days", type=int, default=21, help="how far back to look (make)")
+    s.add_argument("--set", action="append", help="key=value (edit)")
+    s.add_argument("--yes", action="store_true", help="skip the confirmation (fire)")
+    s.add_argument("--dry-run", action="store_true", help="show what would happen (fire)")
+    s.set_defaults(func=cmd_cards)
+
+    s = sub.add_parser("audit", help="every action Hearth has carried out")
+    s.add_argument("-n", "--limit", type=int, default=50)
+    s.add_argument("-v", "--verbose", action="store_true")
+    s.set_defaults(func=cmd_audit)
     return p
 
 
