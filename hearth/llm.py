@@ -1,0 +1,188 @@
+"""Model clients.
+
+Cloud access goes through exactly one door, `EgressGuard.complete()`, which:
+  1. refuses unless cloud is enabled in config and the task is allowed,
+  2. accepts only `SafeText` (raw `str` is a TypeError),
+  3. re-scans the payload and refuses if any identifier or deny-term slipped through,
+  4. logs the request to the `egress` table *before* sending, so failed attempts are visible.
+
+The local Ollama client is added in M3.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass
+
+import httpx
+
+from . import config, pii
+from .store import Store
+
+PREVIEW_CHARS = 200
+DEFAULT_MAX_TOKENS = 4096
+TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+
+API_KEY_ENV = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "openai_compatible": "HEARTH_CLOUD_API_KEY",
+}
+
+
+class EgressRefused(RuntimeError):
+    """The guard declined to send; nothing left the machine."""
+
+
+class CloudError(RuntimeError):
+    """The provider call failed after the request was logged."""
+
+
+@dataclass(frozen=True)
+class CloudRequest:
+    instructions: str
+    content: str
+    max_tokens: int
+
+
+class CloudClient:
+    provider = ""
+
+    def __init__(self, cfg: config.CloudLLM, http: httpx.Client, api_key: str):
+        self.cfg = cfg
+        self.http = http
+        self.api_key = api_key
+
+    def send(self, req: CloudRequest) -> str:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def _post(self, url: str, headers: dict, body: dict) -> dict:
+        try:
+            r = self.http.post(url, headers=headers, json=body, timeout=TIMEOUT)
+        except httpx.HTTPError as e:
+            raise CloudError(f"{self.provider}: {type(e).__name__}") from e
+        if r.status_code >= 400:
+            # The body may echo our request; keep only the status in the error.
+            raise CloudError(f"{self.provider}: HTTP {r.status_code}")
+        try:
+            return r.json()
+        except ValueError as e:
+            raise CloudError(f"{self.provider}: invalid JSON response") from e
+
+
+class AnthropicClient(CloudClient):
+    provider = "anthropic"
+    url = "https://api.anthropic.com/v1/messages"
+
+    def send(self, req: CloudRequest) -> str:
+        data = self._post(
+            self.url,
+            {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
+            {
+                "model": self.cfg.model,
+                "max_tokens": req.max_tokens,
+                "system": req.instructions,
+                "messages": [{"role": "user", "content": req.content}],
+            },
+        )
+        parts = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
+        if not parts:
+            raise CloudError("anthropic: no text in response")
+        return "".join(parts)
+
+
+class OpenAIClient(CloudClient):
+    """OpenAI and any OpenAI-compatible Chat Completions endpoint (OpenRouter, LM Studio, …)."""
+
+    provider = "openai"
+
+    def send(self, req: CloudRequest) -> str:
+        base = self.cfg.url.rstrip("/") if self.cfg.url else "https://api.openai.com/v1"
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        data = self._post(
+            f"{base}/chat/completions",
+            headers,
+            {
+                "model": self.cfg.model,
+                "max_tokens": req.max_tokens,
+                "messages": [
+                    {"role": "system", "content": req.instructions},
+                    {"role": "user", "content": req.content},
+                ],
+            },
+        )
+        try:
+            text = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as e:
+            raise CloudError(f"{self.provider}: unexpected response shape") from e
+        if not isinstance(text, str):
+            raise CloudError(f"{self.provider}: no text in response")
+        return text
+
+
+def make_client(cfg: config.CloudLLM, http: httpx.Client | None = None) -> CloudClient:
+    api_key = os.environ.get(API_KEY_ENV[cfg.provider], "")
+    if not api_key and cfg.provider != "openai_compatible":
+        raise EgressRefused(
+            f"cloud is enabled but {API_KEY_ENV[cfg.provider]} is not set"
+        )
+    cls = AnthropicClient if cfg.provider == "anthropic" else OpenAIClient
+    client = cls(cfg, http or httpx.Client(), api_key)
+    client.provider = cfg.provider
+    return client
+
+
+class EgressGuard:
+    def __init__(
+        self,
+        cfg: config.Config,
+        store: Store,
+        redactor: pii.Redactor | None = None,
+        client: CloudClient | None = None,
+    ):
+        self.cfg = cfg
+        self.store = store
+        self.redactor = redactor or pii.Redactor(cfg.privacy.deny_terms)
+        self._client = client
+
+    def allowed(self, task: str) -> bool:
+        return self.cfg.cloud.enabled and task in self.cfg.cloud.tasks
+
+    def complete(
+        self,
+        task: str,
+        instructions: pii.SafeText,
+        content: pii.SafeText,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+    ) -> str:
+        """Send redacted text to the configured cloud model. The reply is untrusted text."""
+        if not isinstance(instructions, pii.SafeText) or not isinstance(content, pii.SafeText):
+            raise TypeError("cloud requests accept only SafeText; call Redactor.redact() first")
+        if task not in config.CLOUD_TASKS:
+            raise EgressRefused(f"task {task!r} may never use the cloud")
+        if not self.cfg.cloud.enabled:
+            raise EgressRefused("cloud is disabled in config")
+        if task not in self.cfg.cloud.tasks:
+            raise EgressRefused(f"cloud is not enabled for task {task!r}")
+
+        payload = f"{instructions.text}\n\n{content.text}"
+        # Defense in depth: the redactor already ran, so any finding here is a bug.
+        leftovers = pii.scan(payload)
+        if leftovers:
+            kinds = ", ".join(sorted({f.kind for f in leftovers}))
+            raise EgressRefused(f"payload still contains identifiers ({kinds})")
+        if self.redactor.denied_term(payload) is not None:
+            raise EgressRefused("payload mentions a deny-term")
+
+        client = self._client or make_client(self.cfg.cloud)
+        self._client = client
+        encoded = payload.encode()
+        self.store.log_egress(
+            provider=client.provider,
+            task=task,
+            nbytes=len(encoded),
+            preview=content.text[:PREVIEW_CHARS],
+            sha256=hashlib.sha256(encoded).hexdigest(),
+        )
+        return client.send(CloudRequest(instructions.text, content.text, max_tokens))

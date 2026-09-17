@@ -2,7 +2,27 @@
 
 Local-first, proactive personal AI for your Mac. See [PLAN.md](PLAN.md) for the design.
 
-Status: **M0 (skeleton)**: config, state database, `hearth init`, `hearth doctor`.
+Status:
+- **M0 (skeleton)**: config, state database, `hearth init`, `hearth doctor`.
+- **M1 (privacy core)**: PII redaction, `SafeText`, the egress guard, `hearth redact`, `hearth egress`.
+
+## Privacy model
+
+Cloud models are off by default. When enabled in `[llm.cloud]`, every request goes through
+`EgressGuard` (`hearth/llm.py`), which only accepts `SafeText` produced by the redactor
+(`hearth/pii.py`), re-scans the payload, refuses deny-terms, and logs the request before sending.
+
+```sh
+echo "call +1 415 555 0134, card 4111 1111 1111 1111" | .venv/bin/hearth redact
+# call [PHONE_1], card [CARD_1]
+.venv/bin/hearth egress -v   # everything ever sent to a cloud model
+```
+
+The redactor detects emails, phone numbers, payment cards (Luhn), IBANs (mod-97), US SSNs,
+Aadhaar (Verhoeff) and PAN numbers, passport / licence / tax IDs (with context), IP addresses,
+API keys and tokens, private keys, credentials in URLs, passwords/PINs, and crypto addresses.
+Items mentioning any `[privacy] deny_terms` are dropped entirely. API keys are read from
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `HEARTH_CLOUD_API_KEY` (OpenAI-compatible endpoints).
 
 ## Setup
 

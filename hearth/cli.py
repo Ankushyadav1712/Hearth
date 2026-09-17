@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
-from . import __version__, config, doctor
+from . import __version__, config, doctor, pii
 from .store import Store
 
 SYMBOLS = {doctor.OK: "✓", doctor.WARN: "!", doctor.FAIL: "✗"}
@@ -33,6 +34,38 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def cmd_egress(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    state = "ON for " + ", ".join(cfg.cloud.tasks) if cfg.cloud.enabled else "OFF"
+    print(f"Cloud: {state} ({cfg.cloud.provider}, {cfg.cloud.model})\n")
+    with Store() as store:
+        rows = store.recent("egress", args.limit)
+    if not rows:
+        print("Nothing has been sent to the cloud.")
+        return 0
+    for r in rows:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
+        print(f"{when}  {r['provider']:<18} task={r['task']:<6} {r['bytes']:>7} bytes  "
+              f"sha256={r['sha256'][:12]}")
+        if args.verbose:
+            print(f"    {r['redacted_preview']!r}")
+    return 0
+
+
+def cmd_redact(args: argparse.Namespace) -> int:
+    text = sys.stdin.read()
+    redactor = pii.Redactor(config.load().privacy.deny_terms)
+    try:
+        safe = redactor.redact(text)
+    except pii.DeniedContent:
+        print("[dropped: mentions one of your deny_terms]", file=sys.stderr)
+        return 3
+    sys.stdout.write(safe.text)
+    if safe.kinds:
+        print(f"\n[redacted: {', '.join(sorted(safe.kinds))}]", file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -44,6 +77,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("doctor", help="check your setup (read-only)")
     s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("egress", help="show everything that was sent to a cloud model")
+    s.add_argument("-n", "--limit", type=int, default=50)
+    s.add_argument("-v", "--verbose", action="store_true", help="show redacted previews")
+    s.set_defaults(func=cmd_egress)
+
+    s = sub.add_parser("redact", help="redact stdin and print the result (try the redactor)")
+    s.set_defaults(func=cmd_redact)
     return p
 
 
