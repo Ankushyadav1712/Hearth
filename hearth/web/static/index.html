@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hearth</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>Hearth</h1>
+  <div id="summary" class="summary"></div>
+  <div class="run">
+    <button id="run" class="primary">Run now</button>
+    <span id="run-step"></span>
+  </div>
+</header>
+
+<nav id="tabs">
+  <button data-tab="cards" class="active">Cards</button>
+  <button data-tab="notes">Knowledge</button>
+  <button data-tab="items">Items</button>
+  <button data-tab="logs">Logs</button>
+  <button data-tab="status">Status</button>
+</nav>
+
+<main>
+  <section id="tab-cards" class="tab active">
+    <p class="hint">Nothing runs until you press a button here. Drafts only: no email is ever sent.</p>
+    <div id="cards"></div>
+  </section>
+
+  <section id="tab-notes" class="tab">
+    <div class="split">
+      <ul id="note-list"></ul>
+      <article id="note-body" class="note">Pick a note.</article>
+    </div>
+  </section>
+
+  <section id="tab-items" class="tab">
+    <p class="hint">What Hearth kept, with personal details redacted. Junk and sensitive items store no text at all.</p>
+    <div id="items"></div>
+  </section>
+
+  <section id="tab-logs" class="tab">
+    <div class="logtabs">
+      <button data-log="audit" class="active">Actions</button>
+      <button data-log="egress">Sent to cloud</button>
+      <button data-log="mcp_access">AI app reads</button>
+      <button data-log="runs">Runs</button>
+    </div>
+    <div id="log"></div>
+  </section>
+
+  <section id="tab-status" class="tab">
+    <div id="status"></div>
+    <pre id="run-log" class="runlog"></pre>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

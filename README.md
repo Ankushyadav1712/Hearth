@@ -10,6 +10,7 @@ Status:
 - **M4 (knowledge base)**: an editable Obsidian-style Markdown folder; `hearth kb`.
 - **M5 (cards & actions)**: proactive suggestions you approve one by one; `hearth cards`, `hearth audit`.
 - **M6 (local MCP server)**: let AI apps read the knowledge base from this Mac; `hearth mcp`.
+- **M7 (dashboard)**: a local web page for cards, notes, items and every log; `hearth serve`.
 
 ## Data sources
 
@@ -128,6 +129,22 @@ deny  = ["Topics/Money.md"]
 An empty `allow` list means nothing is readable. Paths outside the knowledge base, symlinks
 pointing out of it, and non-Markdown files are refused, and every call is written to the access
 log.
+
+## Dashboard
+
+```sh
+.venv/bin/hearth serve          # prints a one-time link and opens your browser
+.venv/bin/hearth serve --port 9000 --no-open
+```
+
+Five tabs: **Cards** (edit the details, dry-run, run or dismiss), **Knowledge** (read your
+notes), **Items** (what was kept, redacted), **Logs** (actions, cloud requests, AI-app reads,
+runs) and **Status** (model, cloud, sources). "Run now" does a full pass — read, triage, update
+the knowledge base, prepare cards — and streams progress.
+
+It binds to `127.0.0.1` only and needs the token from the printed link: the token is stored in a
+strict same-site cookie *and* must be echoed as a header, so another web page open in your
+browser cannot drive it. No external fonts, scripts or styles are loaded.
 
 ## Privacy model
 
