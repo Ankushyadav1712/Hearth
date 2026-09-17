@@ -127,6 +127,60 @@ def cmd_sources(args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_ingest(args: argparse.Namespace) -> int:
+    from . import pipeline
+    from .llm import OllamaClient
+
+    cfg = config.load()
+    model = OllamaClient(cfg.local)
+    marks = {"keep": "+", "junk": "·", "sensitive": "×"}
+
+    def progress(name, item, outcome):
+        if item is None:
+            print(name, flush=True)
+        elif outcome.verdict == "keep":
+            print(f"  + {outcome.title}", flush=True)
+        else:
+            # Never print titles of dropped items: they may be the sensitive part.
+            print(f"  {marks[outcome.verdict]} ({outcome.verdict})", flush=True)
+
+    print(f"Triaging locally with {cfg.local.model}. The first item can take a couple of "
+          "minutes while the model loads.\n")
+    with Store() as store:
+        try:
+            result = pipeline.ingest(cfg, store, model, only=args.source or None,
+                                     limit=args.limit, progress=progress)
+        except KeyboardInterrupt:
+            print("\nStopped. Progress so far is saved.")
+            return 130
+    c = result.counters
+    print(f"\nKept {c['keep']}, junk {c['junk']}, sensitive {c['sensitive']}, "
+          f"unchanged {c['unchanged']}.")
+    if result.stopped_early:
+        print(f"Stopped at --limit {args.limit}; run again to continue.")
+    for name, err in result.errors.items():
+        print(f"{name}: {err}", file=sys.stderr)
+    return 1 if result.errors else 0
+
+
+def cmd_items(args: argparse.Namespace) -> int:
+    with Store() as store:
+        counts = store.verdict_counts()
+        items = store.kept_items()
+    if args.source:
+        items = [i for i in items if i["source"] == args.source]
+    print(f"{counts.get('keep', 0)} kept · {counts.get('junk', 0)} junk · "
+          f"{counts.get('sensitive', 0)} sensitive (no content stored)\n")
+    for i in items[-args.limit:][::-1]:
+        when = time.strftime("%Y-%m-%d", time.localtime(i["ts"] or i["processed_at"]))
+        tags = ", ".join(i["topics"])
+        print(f"{when}  [{i['source']}] {i['title']}" + (f"  #{tags}" if tags else ""))
+        print(f"            {i['summary']}")
+        if i["people"]:
+            print(f"            people: {', '.join(i['people'])}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -152,6 +206,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name", nargs="?", default="files", help="source name (chats/preview)")
     s.add_argument("-n", "--limit", type=int, default=20)
     s.set_defaults(func=cmd_sources)
+
+    s = sub.add_parser("ingest", help="read new data and triage it with the local model")
+    s.add_argument("--source", action="append", choices=list(config.SOURCE_NAMES),
+                   help="only this source (repeatable)")
+    s.add_argument("--limit", type=int, help="stop after triaging this many items")
+    s.set_defaults(func=cmd_ingest)
+
+    s = sub.add_parser("items", help="list what Hearth has kept (redacted summaries)")
+    s.add_argument("-n", "--limit", type=int, default=30)
+    s.add_argument("--source", choices=list(config.SOURCE_NAMES))
+    s.set_defaults(func=cmd_items)
     return p
 
 

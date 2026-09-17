@@ -6,6 +6,7 @@ Status:
 - **M0 (skeleton)**: config, state database, `hearth init`, `hearth doctor`.
 - **M1 (privacy core)**: PII redaction, `SafeText`, the egress guard, `hearth redact`, `hearth egress`.
 - **M2 (sources)**: files, Apple Notes, iMessage, WhatsApp readers; `hearth sources`.
+- **M3 (triage)**: on-device keep / junk / sensitive judgement with Ollama; `hearth ingest`, `hearth items`.
 
 ## Data sources
 
@@ -25,6 +26,20 @@ local Contacts database.
 .venv/bin/hearth sources chats imessage     # pick chats to opt in
 .venv/bin/hearth sources preview files -n 5 # what would be read (redacted)
 ```
+
+## Triage
+
+```sh
+.venv/bin/hearth ingest --limit 20   # read new data, judge it locally, store redacted summaries
+.venv/bin/hearth items               # what was kept
+.venv/bin/python scripts/eval_triage.py   # accuracy on 16 labelled synthetic items
+```
+
+Every item is judged by the local model (`qwen3:4b` by default, ~2-4 s per item on an 8 GB Mac
+once loaded). Deny-terms mark an item sensitive before the model sees it; malformed model output
+counts as junk; a "keep" whose summary names a sensitive subject (health, finances, legal,
+credentials, …) is re-classified as sensitive; kept summaries are redacted before storage.
+Junk and sensitive items store no text at all, and their titles are never printed.
 
 ## Privacy model
 

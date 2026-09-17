@@ -1,0 +1,107 @@
+"""The ingest pipeline: read new items from each enabled source, triage them locally, store the
+redacted results.
+
+A source's cursor only advances after its whole batch was processed. If a run stops early
+(item limit, Ctrl-C, Ollama failure), the batch is re-read next time and already-processed items
+are skipped by content hash, so nothing is lost and nothing is judged twice.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+from typing import Callable
+
+from . import config, pii, sources, triage
+from .llm import LocalLLMError
+from .store import Store
+
+Progress = Callable[[str, sources.Item | None, triage.Outcome | None], None]
+
+
+@dataclass
+class IngestResult:
+    counters: Counter
+    errors: dict[str, str]
+    stopped_early: bool
+
+    @property
+    def status(self) -> str:
+        if self.errors:
+            return "partial" if self.counters["processed"] else "failed"
+        return "stopped" if self.stopped_early else "ok"
+
+
+def ingest(
+    cfg: config.Config,
+    store: Store,
+    model: triage.JsonModel,
+    *,
+    only: list[str] | None = None,
+    limit: int | None = None,
+    progress: Progress | None = None,
+    source_map: dict[str, sources.Source] | None = None,
+) -> IngestResult:
+    redactor = pii.Redactor(cfg.privacy.deny_terms)
+    counters: Counter = Counter()
+    errors: dict[str, str] = {}
+    stopped = False
+    run_id = store.start_run()
+    report = progress or (lambda *a: None)
+
+    enabled = source_map if source_map is not None else sources.build(cfg)
+    model_down = False
+    try:
+        for name, src in enabled.items():
+            if only and name not in only:
+                continue
+            if model_down or stopped:
+                break
+            try:
+                batch = src.read(store.get_pointer(name))
+            except sources.SourceUnavailable as e:
+                errors[name] = str(e)
+                report(f"{name}: skipped ({e.status})", None, None)
+                continue
+            counters[f"{name}.read"] += len(batch.items)
+            report(f"{name}: {len(batch.items)} item(s) to check", None, None)
+
+            finished = True
+            for item in batch.items:
+                if store.seen_hash(item.source, item.key) == item.content_hash:
+                    counters["unchanged"] += 1
+                    continue
+                if limit is not None and counters["processed"] >= limit:
+                    finished = False
+                    stopped = True
+                    break
+                try:
+                    outcome = triage.triage(item, model, redactor)
+                except LocalLLMError as e:
+                    errors[name] = str(e)
+                    finished = False
+                    model_down = True
+                    break
+                store.upsert_item(
+                    source=item.source,
+                    source_key=item.key,
+                    content_hash=item.content_hash,
+                    verdict=outcome.verdict,
+                    title=outcome.title,
+                    summary=outcome.summary,
+                    topics=outcome.topics,
+                    people=outcome.people,
+                    ts=item.ts,
+                )
+                counters["processed"] += 1
+                counters[outcome.verdict] += 1
+                report(name, item, outcome)
+            if finished and batch.cursor is not None:
+                store.set_pointer(name, batch.cursor)
+    except KeyboardInterrupt:
+        stopped = True
+        raise
+    finally:
+        result = IngestResult(counters, errors, stopped)
+        store.finish_run(run_id, result.status, {**counters, "errors": len(errors)})
+    return result
