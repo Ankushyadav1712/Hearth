@@ -402,6 +402,126 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    """One full pass: read new data, triage it, update the knowledge base, prepare cards."""
+    from . import cards, kb, pipeline, scheduler
+    from .llm import CloudError, EgressRefused, LocalLLMError, OllamaClient
+
+    cfg = config.load()
+    started = time.strftime("%Y-%m-%d %H:%M")
+    say = (lambda *a: None) if args.quiet else print
+
+    if args.scheduled and cfg.schedule.require_ac_power:
+        power = scheduler.power_state()
+        if not power.on_ac:
+            say(f"{started}  skipped: {power.detail} (set require_ac_power = false to run anyway)")
+            return 0
+
+    model = OllamaClient(cfg.local)
+    say(f"{started}  starting ({cfg.local.model})")
+    with Store() as store:
+        try:
+            if not args.skip_ingest:
+                result = pipeline.ingest(cfg, store, model,
+                                         progress=lambda msg, item, out: None)
+                c = result.counters
+                say(f"  read: kept {c['keep']}, junk {c['junk']}, sensitive {c['sensitive']}")
+                for name, err in result.errors.items():
+                    print(f"  {name}: {err}", file=sys.stderr)
+                if result.model_down:
+                    # Without the local model nothing downstream can work; don't pretend.
+                    print("  stopped: the local model is unavailable", file=sys.stderr)
+                    return 1
+            if not args.skip_kb:
+                built = kb.build(cfg, store, model)
+                say(f"  knowledge base: {len(built.written)} note(s) written")
+            if not args.skip_cards:
+                made = cards.make(cfg, store, model)
+                say(f"  cards: {len(made.created)} new, {made.duplicates} already suggested")
+                for reason in made.dropped:
+                    say(f"    dropped: {reason}")
+        except (LocalLLMError, EgressRefused, CloudError) as e:
+            print(f"  stopped: {e}", file=sys.stderr)
+            return 1
+        pending = len(store.list_cards("pending"))
+    say(f"  done. {pending} card(s) waiting — see them with `hearth cards` or `hearth serve`.")
+    return 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    from . import scheduler
+
+    cfg = config.load()
+    if args.action == "install":
+        try:
+            path = scheduler.install(cfg)
+        except RuntimeError as e:
+            print(f"Could not schedule the nightly run: {e}", file=sys.stderr)
+            return 1
+        print(f"Scheduled every day at {cfg.schedule.hour:02d}:{cfg.schedule.minute:02d} "
+              f"as your own user (no root).")
+        print(f"  agent: {path}")
+        print(f"  log:   {scheduler.log_path()}")
+        if cfg.schedule.require_ac_power:
+            print("  It skips the run when you're on battery "
+                  "([schedule] require_ac_power = false to change that).")
+        print("  If the Mac is asleep then, macOS runs it at the next wake. "
+              "Hearth never wakes your Mac.")
+        return 0
+
+    if args.action == "uninstall":
+        removed = scheduler.uninstall()
+        print("Nightly run removed." if removed else "Nothing was scheduled.")
+        return 0
+
+    state = scheduler.status()
+    if not state["installed"]:
+        print("The nightly run is not scheduled. Add it with `hearth schedule install`.")
+        return 0
+    print(f"Scheduled at {state['hour']:02d}:{state['minute']:02d} as {state['user']} "
+          f"({'loaded' if state['loaded'] else 'not loaded — try reinstalling'})")
+    print(f"  agent: {state['path']}")
+    print(f"  log:   {state['log']}")
+    return 0
+
+
+def cmd_wipe(args: argparse.Namespace) -> int:
+    import shutil
+
+    from . import scheduler
+
+    cfg = config.load()
+    targets = [config.data_dir()]
+    if args.notes:
+        targets.append(cfg.kb_dir)
+    existing = [t for t in targets if t.exists()]
+    if not existing and not scheduler.installed():
+        print("Nothing to remove.")
+        return 0
+
+    print("This will permanently delete:")
+    for t in existing:
+        print(f"  {t}")
+    if scheduler.installed():
+        print(f"  the nightly run ({scheduler.plist_path()})")
+    if not args.notes and cfg.kb_dir.exists():
+        print(f"\nYour notes in {cfg.kb_dir} will be KEPT (use --notes to delete them too).")
+    if not args.yes:
+        try:
+            answer = input("\nType 'wipe' to confirm: ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer != "wipe":
+            print("Nothing was deleted.")
+            return 0
+
+    scheduler.uninstall()
+    for t in existing:
+        shutil.rmtree(t, ignore_errors=True)
+    print("Done. Hearth is back to a clean slate; `hearth init` starts again.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -473,6 +593,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-open", action="store_true", help="don't open a browser window")
     s.set_defaults(func=cmd_serve)
+
+    s = sub.add_parser("run", help="one full pass: read, triage, knowledge base, cards")
+    s.add_argument("--scheduled", action="store_true",
+                   help="respect the power rules (used by the nightly job)")
+    s.add_argument("--skip-ingest", action="store_true")
+    s.add_argument("--skip-kb", action="store_true")
+    s.add_argument("--skip-cards", action="store_true")
+    s.add_argument("-q", "--quiet", action="store_true")
+    s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("schedule", help="run Hearth every night (as you, no root)")
+    s.add_argument("action", nargs="?", default="status",
+                   choices=["status", "install", "uninstall"])
+    s.set_defaults(func=cmd_schedule)
+
+    s = sub.add_parser("wipe", help="delete everything Hearth stores")
+    s.add_argument("--notes", action="store_true", help="delete the knowledge base too")
+    s.add_argument("--yes", action="store_true", help="skip the confirmation")
+    s.set_defaults(func=cmd_wipe)
     return p
 
 

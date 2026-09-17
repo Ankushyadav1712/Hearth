@@ -88,7 +88,7 @@ def test_model_down_stops_everything(store):
     model = FakeModel(keep(), LocalLLMError("Ollama unreachable"))
     result = run(store, {"files": files, "notes": notes}, model)
     assert result.errors == {"files": "Ollama unreachable"}
-    assert result.status == "partial"
+    assert result.model_down and result.status == "model-down"
     assert store.get_pointer("files") is None
     assert notes.seen_cursors == []
     assert len(store.kept_items()) == 1
@@ -170,3 +170,10 @@ def test_cli_ingest_limit_message(hearth_home, fake_ollama, capsys):
         (docs / f"d{n}.md").write_text(f"Document number {n} with enough text in it.")
     assert cli.main(["ingest", "--limit", "1"]) == 0
     assert "Stopped at --limit 1" in capsys.readouterr().out
+
+
+def test_model_down_is_flagged(store):
+    files = ListSource("files", [mk("a")])
+    result = run(store, {"files": files}, FakeModel(LocalLLMError("Ollama unreachable")))
+    assert result.model_down and result.status == "model-down"
+    assert store.recent("runs")[0]["status"] == "model-down"

@@ -24,9 +24,12 @@ class IngestResult:
     counters: Counter
     errors: dict[str, str]
     stopped_early: bool
+    model_down: bool = False      # the local model failed: later steps must not run
 
     @property
     def status(self) -> str:
+        if self.model_down:
+            return "model-down"
         if self.errors:
             return "partial" if self.counters["processed"] else "failed"
         return "stopped" if self.stopped_early else "ok"
@@ -102,6 +105,6 @@ def ingest(
         stopped = True
         raise
     finally:
-        result = IngestResult(counters, errors, stopped)
+        result = IngestResult(counters, errors, stopped, model_down)
         store.finish_run(run_id, result.status, {**counters, "errors": len(errors)})
     return result
