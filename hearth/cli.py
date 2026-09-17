@@ -348,6 +348,47 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    import json
+
+    from . import mcp_server
+
+    cfg = config.load()
+    if args.action == "config":
+        print("Add this to your MCP client's config file, e.g. Claude Desktop's\n"
+              "~/Library/Application Support/Claude/claude_desktop_config.json:\n",
+              file=sys.stderr)
+        print(json.dumps(mcp_server.client_config(args.client), indent=2))
+        print(f"\nThe '{args.client}' client reads the notes allowed by "
+              f"[mcp.clients.{args.client}] in {config.config_path()}.", file=sys.stderr)
+        return 0
+
+    if args.action == "log":
+        with Store() as store:
+            rows = store.recent("mcp_access", args.limit)
+        if not rows:
+            print("No AI app has read your knowledge base.")
+            return 0
+        for r in rows:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"]))
+            paths = ", ".join(json.loads(r["paths"])) or "-"
+            print(f"{when}  {r['client']:<16} {r['tool']:<13} {paths}")
+        return 0
+
+    if args.action == "check":
+        vault = mcp_server.Vault.for_client(cfg, args.client)
+        notes = vault.notes()
+        print(f"Client '{args.client}' may read {len(notes)} note(s) in {cfg.kb_dir}")
+        print(f"  allow: {', '.join(vault.allow)}")
+        print(f"  deny:  {', '.join(vault.deny) or '(nothing)'}")
+        for note in notes[: args.limit]:
+            print(f"    {note.path}")
+        return 0
+
+    mcp_server.serve(cfg, args.client)   # stdio: no other output allowed
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -407,6 +448,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-n", "--limit", type=int, default=50)
     s.add_argument("-v", "--verbose", action="store_true")
     s.set_defaults(func=cmd_audit)
+
+    s = sub.add_parser("mcp", help="let AI apps read your knowledge base, locally")
+    s.add_argument("action", nargs="?", default="serve",
+                   choices=["serve", "config", "check", "log"])
+    s.add_argument("--client", default="default", help="which [mcp.clients.*] rules to use")
+    s.add_argument("-n", "--limit", type=int, default=30)
+    s.set_defaults(func=cmd_mcp)
     return p
 
 
