@@ -209,8 +209,11 @@ def docs(hearth_home):
     return root
 
 
-def files_source(root, limit=500):
-    return files.FilesSource(src_cfg(enabled=True, paths=[str(root)], max_files_per_run=limit))
+def files_source(root, limit=500, now=None):
+    # Tests date files a few seconds ahead (so their mtime outweighs the ctime they were just
+    # given); the scan's clock is set an hour ahead so those dates count as the past.
+    return files.FilesSource(src_cfg(enabled=True, paths=[str(root)], max_files_per_run=limit),
+                             now=time.time() + 3600 if now is None else now)
 
 
 def test_files_reads_supported_documents(docs):
@@ -257,6 +260,33 @@ def test_files_says_when_macos_blocks_a_document(docs, monkeypatch):
     [note] = batch.notes
     assert note.startswith("1 document(s) couldn't be opened because macOS blocked access")
     assert "iTerm" in note and "notes" not in note
+
+
+def test_files_a_document_dated_far_ahead_waits_instead_of_blocking(docs):
+    now = time.time() + 5
+    wrong = docs / "wrong-clock.md"
+    wrong.write_text("A document from a machine whose clock is years ahead.")
+    os.utime(wrong, (now + 10 * 86400, now + 10 * 86400))
+    src = files_source(docs, now=now)
+    batch = src.read(None)
+    assert "wrong-clock.md" not in {i.title for i in batch.items}
+    assert float(batch.cursor) <= now
+    fresh = docs / "fresh.md"
+    fresh.write_text("Written the next day, and it must still be read.")
+    later = files_source(docs, now=now + 86400).read(batch.cursor)
+    assert "fresh.md" in {i.title for i in later.items}
+
+
+def test_files_equal_times_at_the_cap_are_read_together(docs):
+    src = files_source(docs, limit=1)
+    cursor = src.read(None).cursor
+    t = float(cursor) + 10
+    for name in ("x.md", "y.md"):
+        p = docs / name
+        p.write_text(f"Document {name} with enough text to keep.")
+        os.utime(p, (t, t))
+    batch = src.read(cursor)
+    assert sorted(i.title for i in batch.items) == ["x.md", "y.md"]
 
 
 def test_files_incremental(docs):

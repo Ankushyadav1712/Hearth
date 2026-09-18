@@ -40,6 +40,7 @@ MIN_CHARS = 12
 KEEP_ALIVE = "1m"                  # free the memory soon after a batch: triage needs its own model
 NUM_CTX = 2048                     # one image (~256 tokens) + prompt + a short reply
 NUM_PREDICT = 200
+SEED = 7
 TAGS_TIMEOUT = httpx.Timeout(10.0, connect=3.0)
 TIMEOUT = httpx.Timeout(600.0, connect=5.0)  # first call may load the model (minutes on 8 GB)
 
@@ -241,7 +242,9 @@ class VisionDescriber:
             "stream": False,
             "think": False,
             "keep_alive": KEEP_ALIVE,
-            "options": {"temperature": 0.2, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
+            # Greedy and seeded: the same image gets the same words when it's read again.
+            "options": {"temperature": 0, "seed": SEED, "num_ctx": NUM_CTX,
+                        "num_predict": NUM_PREDICT},
             "messages": [
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": PROMPT, "images": [image_b64]},

@@ -753,6 +753,73 @@ def test_vision_keeps_a_chat_in_order(vision, tmp_path):
     assert vision.recognize([shot])[shot].text.splitlines() == [t for *_, t in chat]
 
 
+RIGHT_WITH_SHORT = ["Train services will be reduced", "over the holiday weekend due",
+                    "to engineering work that runs", "until May 12.",
+                    "Buses will replace trains on", "the main line."]
+LEFT_LONGER = LEFT_COLUMN[:3] + ["hours at the branches and", "a narrow vote in favour",
+                                 "of the new opening times."]
+
+
+@needs_mac
+def test_vision_keeps_short_column_lines_in_their_column(vision, tmp_path):
+    """A paragraph's short last line, or a short dated one, is still part of its column: it
+    must not be fused to the other column ("hours at the branches and until May 12.")."""
+    article = render(tmp_path, "short-lines", [
+        *[(60, 800 - 32 * i, 24, s) for i, s in enumerate(LEFT_LONGER)],
+        *[(760, 800 - 32 * i, 24, s) for i, s in enumerate(RIGHT_WITH_SHORT)],
+    ], width=1400, height=900)
+    assert vision.recognize([article])[article].text.splitlines() == LEFT_LONGER + RIGHT_WITH_SHORT
+
+
+@needs_mac
+def test_vision_keeps_short_replies_apart_from_a_sidebar(vision, tmp_path):
+    folders = ["Inbox", "Drafts", "Sent", "Archive"]
+    messages = [SENTENCES[0], "The signed one", SENTENCES[2], "Will do tonight"]
+    shot = render(tmp_path, "mail-short", [
+        *[(40, 800 - 40 * i, 24, s) for i, s in enumerate(folders)],
+        *[(400, 800 - 40 * i, 24, s) for i, s in enumerate(messages)],
+    ], width=1440, height=900)
+    assert vision.recognize([shot])[shot].text.splitlines() == folders + messages
+
+
+@needs_mac
+def test_vision_reads_columns_whole_across_paragraph_breaks(vision, tmp_path):
+    """Blank lines between paragraphs, on different rows in each column."""
+    left = ["The council approved the new", "library budget on Monday after", None,
+            "A long debate about opening", "hours at the branches ended",
+            "with a narrow vote in favour"]
+    right = ["Train services will be reduced", "over the holiday weekend due",
+             "to engineering work on the", None, "Buses will replace the trains",
+             "between the two main towns"]
+    page = render(tmp_path, "paragraphs", [
+        *[(60, 800 - 32 * i, 24, s) for i, s in enumerate(left) if s],
+        *[(760, 800 - 32 * i, 24, s) for i, s in enumerate(right) if s],
+    ], width=1400, height=900)
+    assert vision.recognize([page])[page].text.splitlines() == \
+        [s for s in left if s] + [s for s in right if s]
+
+
+@needs_mac
+def test_vision_keeps_a_label_with_its_value(vision, tmp_path):
+    form = render(tmp_path, "form", [
+        (60, 800, 24, "Name:"), (360, 800, 24, "Priya Sharma"),
+        (60, 760, 24, "Address:"), (360, 760, 24, "14 Rose Street, Pune 411001"),
+        (60, 720, 24, "Phone:"), (360, 720, 24, "020 7946 0018"),
+    ], width=1000, height=900)
+    assert vision.recognize([form])[form].text.splitlines() == [
+        "Name: Priya Sharma", "Address: 14 Rose Street, Pune 411001", "Phone: 020 7946 0018"]
+
+
+@needs_mac
+def test_vision_reads_a_long_scrolling_screenshot_at_full_size(vision, tmp_path):
+    """A full-page capture is tall and narrow: shrinking its long side to 4096 px turns 20 px
+    text into 7 px text and garbles it (wrong amounts, too). The area is what's limited."""
+    lines = [f"{s} item {i}" for i, s in enumerate(SENTENCES * 8, start=10)]
+    page = render(tmp_path, "tall", [(60, 9900 - 200 * i, 20, s) for i, s in enumerate(lines)],
+                  width=1200, height=10000)
+    assert vision.recognize([page])[page].text.splitlines() == lines
+
+
 SENTENCES = [
     "Send the draft to Priya before Thursday",
     "Quarterly budget review moved to room 4",

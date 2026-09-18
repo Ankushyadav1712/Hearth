@@ -974,3 +974,11 @@ def test_real_sips_turns_photos_upright_and_strips_metadata(tmp_path, orientatio
     size, corner = red_corner(sent, tmp_path)
     assert size == ((100, 200) if orientation >= 5 else (200, 100))
     assert corner == UPRIGHT_CORNER[orientation]
+
+
+def test_descriptions_are_greedy_and_seeded(image):
+    """The same image should get the same words when it's read again."""
+    d, ollama, _ = describer()
+    d.describe(image)
+    options = ollama.bodies[-1]["options"]
+    assert options["temperature"] == 0 and options["seed"] == vision.SEED

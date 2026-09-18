@@ -97,7 +97,7 @@ max_items = 300                 # newest messages per run
 [sources.images]
 enabled = false                 # screenshots and photos of documents in these folders
 paths = ["~/Documents", "~/Desktop", "~/Downloads"]
-max_items = 100                 # newest new images per run
+max_items = 100                 # images per run (the newest ones on the first run)
 
 [privacy]
 deny_terms = []                 # items mentioning any of these are treated as sensitive

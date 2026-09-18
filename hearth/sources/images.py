@@ -29,7 +29,8 @@ from ..ocr import (MISSING, NO_ACCESS, NOT_DOWNLOADED, SKIPPED, OcrEngine, OcrRe
                    OcrUnavailable)
 from ..vision import VisionDescriber
 from .base import AVAILABLE, NEEDS_FDA, NOT_FOUND, Batch, Item, Source, SourceUnavailable, clip
-from .files import blocked_note, changed_at, cloud_note, pass_cloud_only, walk
+from .files import (blocked_note, changed_at, cloud_note, pass_cloud_only, settle, take,
+                    walk)
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp", ".gif", ".tif",
                         ".tiff"})
@@ -122,10 +123,10 @@ class ImagesSource(Source):
             return AVAILABLE
         return NEEDS_FDA if NEEDS_FDA in states else NOT_FOUND
 
-    def candidates(self) -> list[tuple[Path, float, Path]]:
+    def candidates(self, now: float | None = None) -> list[tuple[Path, float, Path]]:
         """(path, change time, root) for each image worth a look; the rest are counted. The
         change times of images iCloud keeps online are kept in self._cloud."""
-        now = time.time() if self.now is None else self.now
+        now = (time.time() if self.now is None else self.now) if now is None else now
         found: dict[tuple[int, int], tuple[Path, float, Path]] = {}
         cloud: dict[tuple[int, int], float] = {}
         for root in self.roots:
@@ -156,7 +157,8 @@ class ImagesSource(Source):
         self.stats = Counter(library_roots=self.library_roots)
         self._vision_ok = None
         since = None if cursor is None else float(cursor)
-        images = self.candidates()
+        now = time.time() if self.now is None else self.now
+        images = self.candidates(now)
         self.stats["candidates"] = len(images)
         if since is None:
             # First run: the newest images matter most; older ones beyond the cap are
@@ -166,9 +168,9 @@ class ImagesSource(Source):
             complete = True
         else:
             fresh = sorted((f for f in images if f[1] > since), key=lambda f: f[1])
-            chosen = fresh[: self.limit]
+            chosen = take(fresh, self.limit)
             final = chosen[-1][1] if chosen else since
-            complete = len(fresh) <= self.limit
+            complete = len(chosen) == len(fresh)
         self.stats["chosen"] = len(chosen)
         items, stop = self._items(chosen) if chosen else ([], None)
         if stop is not None:
@@ -180,6 +182,7 @@ class ImagesSource(Source):
             self.stats["waiting"] = len(chosen) - stop
             complete = False
         final, self.stats["cloud_only"] = pass_cloud_only(self._cloud, since, final, complete)
+        final = settle(final, now)
         return Batch(items, cursor if final is None else repr(final), self.notes())
 
     def notes(self) -> list[str]:
@@ -233,6 +236,7 @@ class ImagesSource(Source):
                 body, method = f"Description: {description}", "vision"
             self.stats[method] += 1
             name = _line(path.name)
+            model = getattr(self.vision, "model", "")
             items.append(Item(
                 source=self.name,
                 key=str(path),
@@ -241,6 +245,10 @@ class ImagesSource(Source):
                 text=f"Image: {name}\nFolder: {_line(_folder(path, root))}\n{body}",
                 ts=changed,
                 meta={"path": str(path), "method": method},
+                # A description is written afresh on every read and its wording can vary, so
+                # the image itself (and the model) says whether it changed.
+                identity=(f"image described by {model}: {path} changed {changed!r}"
+                          if method == "vision" else None),
             ))
         return items, None
 

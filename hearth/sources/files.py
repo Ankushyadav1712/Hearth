@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
@@ -23,6 +24,7 @@ MAX_DEPTH = 3
 PDF_PAGES = 5
 MIN_CHARS = 20
 SF_DATALESS = 0x40000000    # stat flag: iCloud keeps the content online, not on this Mac
+FUTURE_SLACK = 600          # a change time further ahead than this waits until it's due
 
 SKIP_DIRS = {
     "node_modules", "__pycache__", "venv", "env", "build", "dist", "target", "Pods",
@@ -84,6 +86,21 @@ def walk(root: Path, max_depth: int = MAX_DEPTH, exts: frozenset[str] | set[str]
                 yield Path(e.path), st
             except OSError:
                 continue
+
+
+def take(fresh: list, limit: int, when=lambda f: f[1]) -> list:
+    """The first `limit` of `fresh` (sorted by time), plus any that share the last one's time:
+    the next run starts after that time, so a group of equal times is never split."""
+    chosen = fresh[:limit]
+    while chosen and len(chosen) < len(fresh) and when(fresh[len(chosen)]) == when(chosen[-1]):
+        chosen.append(fresh[len(chosen)])
+    return chosen
+
+
+def settle(final: float | None, now: float) -> float | None:
+    """The cursor never goes past the time of this scan: something saved just after the scan
+    must still count as new, even when a file dated a little ahead was read."""
+    return None if final is None else min(final, now)
 
 
 def pass_cloud_only(times, since: float | None, final: float | None,
@@ -167,9 +184,10 @@ def _tidy(text: str) -> str:
 class FilesSource(Source):
     name = "files"
 
-    def __init__(self, cfg: config.SourceConfig):
+    def __init__(self, cfg: config.SourceConfig, now: float | None = None):
         self.roots = [config.expand(p) for p in cfg.paths]
         self.limit = cfg.max_files_per_run
+        self.now = now                  # the scan's clock; tests set it
 
     def status(self) -> str:
         if not self.roots:
@@ -187,16 +205,25 @@ class FilesSource(Source):
             return AVAILABLE
         return NEEDS_FDA if NEEDS_FDA in states else NOT_FOUND
 
-    def candidates(self, cloud_only: list | None = None) -> list[tuple[Path, float]]:
+    def candidates(self, cloud_only: list | None = None,
+                   now: float | None = None) -> list[tuple[Path, float]]:
+        """(path, change time) of each document. One dated further ahead than FUTURE_SLACK (a
+        wrong clock) waits until its time; otherwise it would push the cursor past every
+        document to come."""
+        now = time.time() if now is None else now
         seen: dict[Path, float] = {}
         for root in self.roots:
             for path, st in walk(root, cloud_only=cloud_only):
-                seen[path] = changed_at(st)
+                if changed_at(st) <= now + FUTURE_SLACK:
+                    seen[path] = changed_at(st)
+        if cloud_only is not None:
+            cloud_only[:] = [(p, st) for p, st in cloud_only if changed_at(st) <= now + FUTURE_SLACK]
         return list(seen.items())
 
     def read(self, cursor: str | None) -> Batch:
+        now = time.time() if self.now is None else self.now
         cloud: list[tuple[Path, os.stat_result]] = []
-        files = self.candidates(cloud)
+        files = self.candidates(cloud, now)
         since = None if cursor is None else float(cursor)
         if since is None:
             # First run: the newest files matter most. The cursor jumps to the newest
@@ -206,11 +233,12 @@ class FilesSource(Source):
             complete = True
         else:
             fresh = sorted((f for f in files if f[1] > since), key=lambda f: f[1])
-            chosen = fresh[: self.limit]
+            chosen = take(fresh, self.limit)
             new_cursor = chosen[-1][1] if chosen else since
-            complete = len(fresh) <= self.limit
+            complete = len(chosen) == len(fresh)
         times = {(st.st_dev, st.st_ino): changed_at(st) for _, st in cloud}.values()
         new_cursor, left = pass_cloud_only(times, since, new_cursor, complete)
+        new_cursor = settle(new_cursor, now)
         notes = cloud_note(left, "document")
         if new_cursor is None:
             return Batch([], cursor, notes)

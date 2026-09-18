@@ -115,9 +115,10 @@ Reminders and Mail are off until you enable them (`hearth config update` adds th
 an older config). Upcoming events and reminders are shown to cards as "upcoming" and "already in
 the calendar", so Hearth suggests preparing for them rather than creating duplicates.
 
-**Images** are off until you enable `[sources.images]`. Each run reads up to 100 of the newest
-new `.png .jpg .heic .webp .gif .tiff` files (icons and thumbnails under 10 KB, anything in
-`~/Library` and the Photos library are skipped). The text is read by a small Swift helper that
+**Images** are off until you enable `[sources.images]`. Each run reads up to 100
+`.png .jpg .heic .webp .gif .tiff` files: the newest ones on the first run, then new ones in
+the order they arrived (icons and thumbnails under 10 KB, anything in `~/Library` and the Photos
+library are skipped). The text is read by a small Swift helper that
 Hearth compiles on your Mac from `hearth/native/ocr.swift` the first time (about 20 s; nothing
 is downloaded). Images with little text, such as photos and diagrams, go to the image model
 instead, which writes a sentence or two about them; without that model they are passed over,
@@ -255,7 +256,7 @@ days = 90
 [sources.images]
 enabled = false
 paths = ["~/Documents", "~/Desktop", "~/Downloads"]
-max_items = 100                 # newest new images per run
+max_items = 100                 # images per run (the newest ones on the first run)
 
 [privacy]
 deny_terms = []                 # items mentioning these are dropped, model never sees them
@@ -303,7 +304,8 @@ if you had typed it there.) Items judged sensitive —
 health, money, legal, credentials, your own blocked words — are dropped without storing any
 text. Images never leave your Mac either: text is read on-device, and the copy handed to the
 local image model is shrunk and stripped of its metadata (camera, GPS position) first. Hearth's
-requests to Ollama never go through a proxy, even one set in System Settings. Your notes live in
+requests to Ollama never go through a proxy, even one set in System Settings. (This assumes the
+models in `[llm.local]` run on your Mac: Ollama's `-cloud` models run on Ollama's servers.) Your notes live in
 a plain folder you can read, edit or delete at any time, and
 `hearth wipe` removes everything. There is no telemetry, no account and no server.
 
@@ -344,9 +346,10 @@ hearth/
   firing them.
 - **Speed**: about 2–4 s per item once the model is loaded, and roughly 100 s for the first load
   on an 8 GB Mac.
-- **Images**: reading text takes about half a second per image. Describing an image with the
-  local model is much slower (likely tens of seconds each on an 8 GB Mac), and handwriting and
-  very small text are read less reliably.
+- **Images**: reading text takes about half a second for a small image and 2–5 s for a
+  full-screen Retina screenshot, which is read in tiles so small text survives; a first run of
+  100 screenshots can take a few minutes. Describing an image with the local model is slower
+  still (likely tens of seconds each on an 8 GB Mac), and handwriting is read less reliably.
 - **Full Disk Access** is required for Notes and Messages. You grant it yourself in System
   Settings; Hearth never edits permission databases.
 - Not a security-audited product. Read the code — that's the point.

@@ -16,7 +16,7 @@ import Foundation
 import ImageIO
 import Vision
 
-let maxSide = 4096                  // longest side handed to Vision, in pixels
+let maxPixels = 4096 * 4096         // decoded area handed to Vision; a tall page is tiled, not shrunk
 let maxSourcePixels = 100_000_000   // bigger images are refused, not decoded (decompression bombs)
 let dataless: UInt32 = 0x40000000   // SF_DATALESS: the content is in iCloud, not on this Mac
 
@@ -49,9 +49,10 @@ func checkOpenable(_ path: String) throws {
     close(fd)
 }
 
-/// Decodes the first frame, upright (EXIF orientation applied) and at most `maxSide` pixels on
-/// its longest side. ImageIO subsamples while decoding where the format allows, so a big photo
-/// never sits in memory at full size.
+/// Decodes the first frame, upright (EXIF orientation applied) and at most `maxPixels` in area.
+/// The area, not the long side, is what's limited: a long scrolling screenshot keeps its text
+/// size and is read in tiles. ImageIO subsamples while decoding where the format allows, so a
+/// big photo never sits in memory at full size.
 func loadImage(_ path: String) throws -> CGImage {
     try checkOpenable(path)
     let url = URL(fileURLWithPath: path)
@@ -67,10 +68,12 @@ func loadImage(_ path: String) throws -> CGImage {
     let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
     if overflow || pixels > maxSourcePixels { throw Failure.tooLarge }
 
+    let scale = min(1.0, (Double(maxPixels) / Double(pixels)).squareRoot())
+    let longSide = max(1, Int(Double(max(width, height)) * scale))
     let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: min(maxSide, max(width, height)),
+        kCGImageSourceThumbnailMaxPixelSize: longSide,
         kCGImageSourceShouldCacheImmediately: true,
     ]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
@@ -285,14 +288,29 @@ struct Segment {
 
 /// May `piece` continue `segment` on its right? Close neighbours always may (Vision sometimes
 /// splits one line in two). Across a wide gap only a short value may: a price or date beside its
-/// label, or a cell in a table of short cells. So a sidebar or a second column is never fused
-/// into the text beside it.
-func continues(_ segment: Segment, _ piece: Line) -> Bool {
+/// label, or a cell in a table of short cells, and not when the piece is a short line of a
+/// column of prose (the end of a paragraph, a short reply beside a sidebar). So a sidebar or a
+/// second column is never fused into the text beside it. A short label ending in ":" keeps its
+/// value, however long.
+func continues(_ segment: Segment, _ piece: Line, _ lines: [Line]) -> Bool {
     let height = max(segment.box.height, piece.box.height)
     if piece.box.minX - segment.box.maxX <= height { return true }
+    if segment.text.hasSuffix(":") && segment.lastPiece <= 24 { return true }  // "Address:"
     let value = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
-    if value.count > 16 { return false }
+    if value.count > 16 || inProse(piece, lines) { return false }
     return value.contains(where: \.isNumber) || segment.lastPiece <= 30
+}
+
+/// Does a longer line start where this piece starts, just above or below it? Then the piece is
+/// part of a column of text, not a value beside a label (prices line up with other prices).
+func inProse(_ piece: Line, _ lines: [Line]) -> Bool {
+    let height = max(piece.box.height, 1)
+    return lines.contains { other in
+        let apart = abs(other.box.midY - piece.box.midY)
+        return apart > 0.5 * height && apart <= 4 * height
+            && abs(other.box.minX - piece.box.minX) <= height
+            && other.text.trimmingCharacters(in: .whitespacesAndNewlines).count > 16
+    }
 }
 
 /// Lines in reading order. Pieces side by side on one row (a label and its value on a receipt,
@@ -329,7 +347,7 @@ func readingOrder(_ lines: [Line]) -> [String] {
         var current: Segment? = nil
         for piece in pieces {
             let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if var segment = current, continues(segment, piece) {
+            if var segment = current, continues(segment, piece, lines) {
                 segment.text += " " + text
                 segment.box = segment.box.union(piece.box)
                 segment.lastPiece = text.count
@@ -343,10 +361,13 @@ func readingOrder(_ lines: [Line]) -> [String] {
     }
 
     // Columns. A segment continues the block whose last segment sits just above it and shares
-    // most of its width, unless something else came in between (the other side of a chat). A
-    // segment under several blocks at once (a heading across two columns) ends them all.
-    // Blocks come out in the order they started, which is top to bottom, then left to right.
+    // most of its width, unless something that started below that segment came in between (the
+    // other side of a chat; a neighbouring column that was already running doesn't count, so a
+    // paragraph break in one column doesn't split it). A segment under several blocks at once (a
+    // heading across two columns) ends them all. Blocks come out in the order they started,
+    // which is top to bottom, then left to right.
     var blocks: [[Int]] = []
+    var blockOf: [Int] = []
     var open: [Int] = []
     for (k, segment) in segments.enumerated() {
         open.removeAll { b in
@@ -363,15 +384,21 @@ func readingOrder(_ lines: [Line]) -> [String] {
                   segment.box.minY - last.box.maxY <= 2.5 * height
             else { return false }
             let slack = 0.2 * height
-            return !segments[(j + 1)..<k].contains {
-                $0.box.minY >= last.box.maxY - slack && $0.box.maxY <= segment.box.minY + slack
+            return !((j + 1)..<k).contains { i in
+                let between = segments[i].box
+                let started = segments[blocks[blockOf[i]][0]].box
+                return between.minY >= last.box.maxY - slack
+                    && between.maxY <= segment.box.minY + slack
+                    && started.minY >= last.box.maxY - slack
             }
         }
         if fits.count == 1 {
             blocks[fits[0]].append(k)
+            blockOf.append(fits[0])
         } else {
             open.removeAll { fits.contains($0) }
             blocks.append([k])
+            blockOf.append(blocks.count - 1)
             open.append(blocks.count - 1)
         }
     }

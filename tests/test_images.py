@@ -90,6 +90,9 @@ def img(folder: Path, name: str, size: int = 20_000, t: float | None = None) -> 
 def source(roots, ocr=None, vision=None, limit=100, now=None):
     roots = roots if isinstance(roots, list) else [roots]
     cfg = config.SourceConfig(enabled=True, paths=[str(r) for r in roots], max_items=limit)
+    # Tests date images a few seconds ahead (so their mtime outweighs the ctime they were just
+    # given); the scan's clock is set an hour ahead so those dates count as the past.
+    now = time.time() + 3600 if now is None else now
     return images.ImagesSource(cfg, ocr=ocr or FakeOcr(), vision=vision, now=now)
 
 
@@ -602,7 +605,7 @@ def test_a_root_that_links_into_library_is_never_read(hearth_home):
 def test_an_image_a_few_hours_ahead_waits_instead_of_blocking(docs):
     """Unzipped from a sender in a time zone ahead: the file waits until its time, and images
     made meanwhile are still read."""
-    now = time.time()
+    now = time.time() + 5                        # every file's own ctime is before this
     img(docs, "from-zip.png", t=now + 20 * 3600)
     img(docs, "older.png", t=now - 60)
     ocr = FakeOcr({"from-zip.png": TEXT, "older.png": TEXT, "new-shot.png": TEXT})
@@ -697,3 +700,57 @@ def test_image_items_flow_through_triage(docs):
         assert kept["title"] == "Plumber invoice"
     prompt = model.calls[0]
     assert "an image from the user's files" in prompt and "Text in the image:" in prompt
+
+
+def test_a_group_of_equal_times_is_never_split_by_the_cap(docs):
+    t = float(int(time.time())) + 100
+    for n in ("a.png", "b.png", "c.png"):
+        img(docs, n, t=t)
+    src = source(docs, FakeOcr({n: TEXT for n in ("a.png", "b.png", "c.png")}), limit=2)
+    batch = src.read(repr(t - 10))
+    assert sorted(i.title for i in batch.items) == ["a.png", "b.png", "c.png"]
+    assert src.read(batch.cursor).items == []
+
+
+def test_the_cursor_never_passes_the_scan_time(docs):
+    """A file dated 5 minutes ahead (a camera with a fast clock) is read, but a screenshot
+    saved right after the scan must still count as new next time."""
+    now = time.time() + 5
+    img(docs, "from-camera.jpg", t=now + 300)
+    src = source(docs, FakeOcr({"from-camera.jpg": TEXT, "shot.png": TEXT}), now=now)
+    batch = src.read(repr(now - 1000))
+    assert [i.title for i in batch.items] == ["from-camera.jpg"]
+    assert float(batch.cursor) == pytest.approx(now)
+    img(docs, "shot.png", t=now + 2)
+    later = source(docs, FakeOcr({"from-camera.jpg": TEXT, "shot.png": TEXT}), now=now + 3600)
+    assert "shot.png" in {i.title for i in later.read(batch.cursor).items}
+
+
+class WordyVision(FakeVision):
+    """A real model's wording can differ from one read to the next."""
+
+    def describe(self, path):
+        self.calls.append(path.name)
+        return f"A photo of a garden, take {len(self.calls)}."
+
+
+def test_described_images_are_not_judged_again_when_the_wording_changes(docs):
+    """The reviewer's case: `hearth ingest --limit 3` over 6 photos must make progress."""
+    t = time.time()
+    for i in range(6):
+        img(docs, f"photo{i}.jpg", t=t + i)
+    src = source(docs, FakeOcr(), WordyVision())
+    judged = []
+    with Store() as store:
+        for _ in range(3):
+            model = FakeModel(*[keep()] * 10)
+            pipeline.ingest(config.load(), store, model, source_map={"images": src}, limit=3)
+            judged.append(len(model.calls))
+        assert store.get_pointer("images") is not None
+    assert judged == [3, 3, 0]
+
+
+def test_an_image_read_by_ocr_is_identified_by_its_text(docs):
+    p = img(docs, "shot.png")
+    [item] = source(docs, FakeOcr({p.name: TEXT})).read(None).items
+    assert item.identity is None
