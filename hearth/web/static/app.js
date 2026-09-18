@@ -188,7 +188,7 @@ const LOG_COLUMNS = {
   audit: [["ts", "When"], ["action_type", "Action"], ["outcome", "Outcome"]],
   egress: [["ts", "When"], ["provider", "Provider"], ["task", "Task"], ["bytes", "Bytes"], ["redacted_preview", "Redacted preview"]],
   mcp_access: [["ts", "When"], ["client", "App"], ["tool", "Tool"], ["paths", "Notes"]],
-  runs: [["started_at", "Started"], ["status", "Status"], ["counters", "Counters"]],
+  runs: [["started_at", "Started"], ["status", "Status"], ["problems", "Problems"], ["counters", "Counters"]],
 };
 
 async function loadLog() {

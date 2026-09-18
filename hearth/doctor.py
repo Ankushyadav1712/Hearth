@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 
 from . import config
+from .sources.base import fda_app
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 
@@ -125,8 +126,8 @@ def check_full_disk_access(cfg: config.Config, home: Path | None = None) -> Chec
     return Check(
         "Full Disk Access", FAIL,
         f"not granted, but needed for: {', '.join(needs)}",
-        "System Settings → Privacy & Security → Full Disk Access → enable the app running "
-        "Hearth (e.g. Terminal or VS Code), then restart it. Hearth never changes this for you.",
+        f"System Settings → Privacy & Security → Full Disk Access → enable {fda_app()}, "
+        "then restart it. Hearth never changes this for you.",
     )
 
 

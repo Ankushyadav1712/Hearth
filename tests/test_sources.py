@@ -651,3 +651,27 @@ def test_whatsapp_mentions_become_names(tmp_path):
                                   contacts=Contacts({}))
     [item] = src.read(None).items
     assert item.text == "Alex: congrats @Priya and @Jo, ping @WhatsApp user"
+
+
+@pytest.mark.parametrize("term, expected", [
+    ("iTerm.app", "iTerm"), ("Apple_Terminal", "Terminal"), ("vscode", "Visual Studio Code"),
+    ("SomeNewTerm", "SomeNewTerm"),
+])
+def test_fda_app_names_the_terminal(monkeypatch, term, expected):
+    monkeypatch.setenv("TERM_PROGRAM", term)
+    assert expected in base.fda_app()
+
+
+def test_fda_app_without_terminal_is_python(monkeypatch):
+    """launchd jobs have no TERM_PROGRAM: macOS checks the Python executable itself."""
+    import sys
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    assert str(Path(sys.executable).resolve()) in base.fda_app()
+
+
+def test_explain_messages(monkeypatch):
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    fda = base.explain(base.SourceUnavailable(base.NEEDS_FDA, "/a.db"))
+    assert fda.startswith("needs Full Disk Access") and "iTerm" in fda and "restart" in fda
+    assert base.explain(base.SourceUnavailable(base.NOT_FOUND, "/a.db")) == "not found: /a.db"

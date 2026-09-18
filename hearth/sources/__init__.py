@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from .. import config
-from .base import AVAILABLE, NEEDS_FDA, NOT_FOUND, Batch, Item, Source, SourceUnavailable
+from .base import (AVAILABLE, NEEDS_FDA, NOT_FOUND, Batch, Item, Source, SourceUnavailable,
+                   explain, fda_app)
 from .files import FilesSource
 from .imessage import IMessageSource
 from .notes import NotesSource
@@ -18,7 +19,7 @@ REGISTRY: dict[str, type[Source]] = {
 
 __all__ = [
     "AVAILABLE", "NEEDS_FDA", "NOT_FOUND", "Batch", "Item", "Source", "SourceUnavailable",
-    "REGISTRY", "build", "get",
+    "REGISTRY", "build", "explain", "fda_app", "get",
 ]
 
 
