@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote, urlencode
 
 from . import config
 
@@ -152,9 +153,17 @@ class Action:
 class Runner:
     """Runs the side effects. Injectable so tests never touch real apps."""
 
-    def __init__(self, kb_dir: Path | None = None, dry_run: bool = False):
+    def __init__(self, kb_dir: Path | None = None, dry_run: bool = False,
+                 email: str = "mail", gmail_account: str = ""):
         self.kb_dir = kb_dir
         self.dry_run = dry_run
+        self.email = email
+        self.gmail_account = gmail_account
+
+    @classmethod
+    def from_config(cls, cfg: config.Config, dry_run: bool = False) -> "Runner":
+        return cls(kb_dir=cfg.kb_dir, dry_run=dry_run, email=cfg.actions.email,
+                   gmail_account=cfg.actions.gmail_account)
 
     def osascript(self, script: str, args: list[str]) -> str:
         if self.dry_run:
@@ -291,7 +300,39 @@ def _run_event(runner: Runner, p: dict) -> str:
     return "event created in Calendar (check it before it matters)"
 
 
+GMAIL_COMPOSE = "https://mail.google.com/mail/"
+# Google rejects request lines longer than ~8,200 characters with a bare "400 Bad Request"
+# (measured), and a signed-out redirect re-encodes the whole link again. Percent-encoding turns
+# one character into 3 (space) to 12 (emoji), so a 4,000-character Hindi or Chinese body can
+# reach 36,000+. Stay well under the limit and fall back to the clipboard for the body.
+GMAIL_MAX_URL = 7000
+
+
+def gmail_compose_url(to: list[str], subject: str, body: str, account: str = "") -> str:
+    """A Gmail compose link with the fields filled in. Every value is percent-encoded, so text
+    in the subject or body can never add or change parameters (e.g. a second recipient)."""
+    params = {"view": "cm", "fs": "1", "to": ",".join(to), "su": subject, "body": body}
+    if account:
+        params["authuser"] = account
+    return GMAIL_COMPOSE + "?" + urlencode(params, quote_via=quote, safe="")
+
+
 def _run_email_draft(runner: Runner, p: dict) -> str:
+    if runner.email == "gmail":
+        url = gmail_compose_url(p["to"], p["subject"], p["body"], runner.gmail_account)
+        if len(url) <= GMAIL_MAX_URL:
+            runner.open_url(url)
+            return "Gmail draft opened in your browser — nothing was sent"
+        # Too long for a link: open the draft without the body and hand the body over via the
+        # clipboard, rather than opening a "Bad Request" page and reporting success.
+        short = gmail_compose_url(p["to"], p["subject"], "", runner.gmail_account)
+        if len(short) > GMAIL_MAX_URL:
+            raise ActionError("this draft's recipients and subject are too long for a Gmail link; "
+                              "shorten them or set [actions] email = \"mail\"")
+        runner.clipboard(p["body"])
+        runner.open_url(short)
+        return ("Gmail draft opened in your browser without the body, which was too long for a "
+                "link — it is on your clipboard, paste it in (⌘V). Nothing was sent")
     runner.osascript(MAIL_DRAFT_SCRIPT, [p["subject"], p["body"], *p["to"]])
     return "draft opened in Mail — nothing was sent"
 
@@ -335,7 +376,7 @@ ACTIONS: dict[str, Action] = {
                              ("Minutes", p.get("minutes", "60")), ("Notes", p.get("notes"))),
         ),
         Action(
-            "draft_email", "Open a draft in Mail (never sends it)",
+            "draft_email", "Open an email draft for the user to review (never sends it)",
             (Field("to", "email_list", True), Field("subject", "text", True, 200),
              Field("body", "lines", True, MAX_TEXT)),
             _run_email_draft,

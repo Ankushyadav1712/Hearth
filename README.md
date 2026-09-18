@@ -48,11 +48,12 @@ Hearth's answer is written into the code, not the marketing:
                       └──────────────►  cards → you press a button → one validated action
                                                                       │
   Claude Desktop ──── local MCP (stdio) ──── notes                     ▼
-                                                        Reminders · Calendar · Mail draft
+                                                        Reminders · Calendar · email draft
                                                         note · link · clipboard
 ```
 
-Only the optional cloud step ever reaches the network, and only with redacted text.
+Only the optional cloud step reaches the network on its own, and only with redacted text. The
+one other exception is an email card you fire with `[actions] email = "gmail"` (see below).
 
 ## Install
 
@@ -155,7 +156,7 @@ can only *name* an action and fill in parameters; code decides what is allowed.
 |---|---|
 | `create_reminder` | adds a reminder to Reminders |
 | `create_calendar_event` | adds an event to Calendar |
-| `draft_email` | opens a draft in Mail — **never sends** |
+| `draft_email` | opens a draft in Mail, or a Gmail compose window in your browser — **never sends** |
 | `create_note` | saves a note in `Hearth Knowledge/Drafts` (never overwrites) |
 | `open_url` | opens an `https://` link |
 | `copy_to_clipboard` | copies text |
@@ -232,10 +233,22 @@ days = 90
 [privacy]
 deny_terms = []                 # items mentioning these are dropped, model never sees them
 
+[actions]
+email = "mail"                  # "gmail": email cards open a Gmail compose window instead
+gmail_account = ""              # optional, which signed-in Google account to use
+
 [schedule]
 hour = 3
 require_ac_power = true
 ```
+
+**Gmail drafts.** If you don't use the Mail app, set `email = "gmail"`. Firing an email card then
+opens Gmail's compose window in your browser with the recipients, subject and body filled in, using
+the session you're already signed into — no password or API key in Hearth. You review it and press
+Send yourself. Be aware that the draft travels to Google inside the link when the window opens,
+and the link stays in your browser history. Long drafts (especially in Hindi, Chinese or with
+emoji, which take far more space in a link) open without the body, which is put on your clipboard
+to paste.
 
 Cloud API keys come from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `HEARTH_CLOUD_API_KEY`.
 `HEARTH_HOME=/some/dir` relocates everything, which is handy for trying Hearth on throwaway data.
@@ -244,7 +257,9 @@ Cloud API keys come from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `HEARTH_CLOUD_
 
 Nothing leaves your Mac unless you turn cloud on for a specific task. When you do, only
 redacted summaries are sent, through a single guarded path that refuses raw text by type, and
-every request is recorded with its size, a hash and a redacted preview. Items judged sensitive —
+every request is recorded with its size, a hash and a redacted preview. (The one other case is
+an email card you fire in Gmail mode: that single draft is handed to Gmail in your browser, as
+if you had typed it there.) Items judged sensitive —
 health, money, legal, credentials, your own blocked words — are dropped without storing any
 text. Your notes live in a plain folder you can read, edit or delete at any time, and
 `hearth wipe` removes everything. There is no telemetry, no account and no server.

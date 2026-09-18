@@ -8,7 +8,7 @@ from hearth.actions import ActionError, Field, Runner
 
 class FakeRunner(Runner):
     def __init__(self, dry_run=False, **kw):
-        super().__init__(dry_run=dry_run, **kw)
+        super().__init__(dry_run=dry_run, **kw)  # accepts email= / gmail_account= too
         self.scripts = []
         self.opened = []
         self.copied = []
@@ -221,3 +221,102 @@ def test_catalogue_is_draft_only():
 def test_preview_lines():
     lines = actions.preview("draft_email", {"to": ["a@b.io"], "subject": "Hi", "body": "Text"})
     assert lines == ["To: a@b.io", "Subject: Hi", "Body: Text"]
+
+
+# --- Gmail compose drafts -------------------------------------------------------------------
+
+from urllib.parse import parse_qs, urlsplit  # noqa: E402
+
+
+def gmail_fields(url):
+    parts = urlsplit(url)
+    assert (parts.scheme, parts.netloc, parts.path) == ("https", "mail.google.com", "/mail/")
+    return {k: v for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
+
+
+def test_gmail_compose_url_fields():
+    url = actions.gmail_compose_url(["a@b.io", "c@d.io"], "Lunch Friday?",
+                                    "Hi Sam,\nDoes 1pm work?\n— A", "me@gmail.com")
+    f = gmail_fields(url)
+    assert f["view"] == ["cm"] and f["fs"] == ["1"]
+    assert f["to"] == ["a@b.io,c@d.io"]
+    assert f["su"] == ["Lunch Friday?"]
+    assert f["body"] == ["Hi Sam,\nDoes 1pm work?\n— A"]
+    assert f["authuser"] == ["me@gmail.com"]
+
+
+@pytest.mark.parametrize("subject, body", [
+    ("x&to=evil@attacker.io", "fine"),
+    ("fine", "hello&bcc=evil@attacker.io&su=hijacked"),
+    ("a#fragment?q=1", "100% sure; a=b&c"),
+    ("émoji ✓ 日本", "line1\r\nline2\ttab"),
+])
+def test_gmail_url_cannot_be_hijacked_by_text(subject, body):
+    f = gmail_fields(actions.gmail_compose_url(["a@b.io"], subject, body))
+    assert f["to"] == ["a@b.io"] and f["su"] == [subject] and f["body"] == [body]
+    assert "bcc" not in f and "authuser" not in f
+
+
+def test_draft_email_via_gmail_opens_browser_not_mail():
+    runner = FakeRunner(email="gmail", gmail_account="me@gmail.com")
+    result = actions.run("draft_email", {"to": ["a@b.io"], "subject": "Hi", "body": "Text"},
+                         runner)
+    assert runner.scripts == []                       # the Mail app is not touched
+    [url] = runner.opened
+    assert gmail_fields(url)["su"] == ["Hi"]
+    assert "Gmail" in result and "nothing was sent" in result
+
+
+def test_draft_email_defaults_to_mail_app():
+    runner = FakeRunner()
+    actions.run("draft_email", {"to": ["a@b.io"], "subject": "Hi", "body": "Text"}, runner)
+    assert runner.opened == [] and len(runner.scripts) == 1
+
+
+def test_gmail_dry_run_opens_nothing():
+    runner = Runner(dry_run=True, email="gmail")
+    assert "dry run" in actions.run("draft_email",
+                                    {"to": ["a@b.io"], "subject": "s", "body": "b"}, runner)
+
+
+def test_runner_from_config(hearth_home):
+    import tomllib
+
+    from hearth import config
+    cfg = config.parse(tomllib.loads(config.DEFAULT_CONFIG.replace(
+        'email = "mail"', 'email = "gmail"').replace(
+        'gmail_account = ""', 'gmail_account = "me@gmail.com"')))
+    runner = Runner.from_config(cfg, dry_run=True)
+    assert (runner.email, runner.gmail_account, runner.dry_run) == ("gmail", "me@gmail.com", True)
+    assert runner.kb_dir == cfg.kb_dir
+
+
+@pytest.mark.parametrize("body", ["नमस्ते दुनिया " * 280, "你好世界" * 1000, "🙂" * 4000])
+def test_long_non_latin_gmail_body_goes_to_clipboard(body):
+    """Found in review: Google rejects compose links over ~8,200 chars with '400 Bad Request',
+    and a 4,000-character Hindi/Chinese/emoji body encodes to 36,000+ chars."""
+    body = body[:4000]
+    params = actions.validate("draft_email", {"to": ["a@b.io"], "subject": "Hi", "body": body})
+    assert len(actions.gmail_compose_url(params["to"], "Hi", params["body"])) > actions.GMAIL_MAX_URL
+    runner = FakeRunner(email="gmail")
+    result = actions.run("draft_email", params, runner)
+    [url] = runner.opened
+    assert len(url) <= actions.GMAIL_MAX_URL
+    fields = gmail_fields(url)
+    assert fields["su"] == ["Hi"] and fields["to"] == ["a@b.io"] and fields["body"] == [""]
+    assert runner.copied == [params["body"]]
+    assert "clipboard" in result and "Nothing was sent" in result
+
+
+def test_short_gmail_body_stays_in_the_link():
+    runner = FakeRunner(email="gmail")
+    actions.run("draft_email", {"to": ["a@b.io"], "subject": "Hi", "body": "Short note."}, runner)
+    assert runner.copied == [] and gmail_fields(runner.opened[0])["body"] == ["Short note."]
+
+
+def test_gmail_link_too_long_even_without_body(monkeypatch):
+    monkeypatch.setattr(actions, "GMAIL_MAX_URL", 60)
+    runner = FakeRunner(email="gmail")
+    with pytest.raises(ActionError, match="too long for a Gmail link"):
+        actions.run("draft_email", {"to": ["a@b.io"], "subject": "A subject", "body": "b"}, runner)
+    assert runner.opened == [] and runner.copied == []
