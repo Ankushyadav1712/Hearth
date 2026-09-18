@@ -81,13 +81,13 @@ def check_config() -> tuple[Check, config.Config | None]:
 
 
 def check_ollama(cfg: config.Config, client: httpx.Client | None = None) -> list[Check]:
-    client = client or httpx.Client(timeout=3)
+    client = client or httpx.Client(timeout=3, trust_env=False)    # same as OllamaClient
     url = cfg.local.url.rstrip("/")
     try:
         r = client.get(f"{url}/api/tags")
         r.raise_for_status()
         models = [m.get("name", "") for m in r.json().get("models", [])]
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
         installed = shutil.which("ollama") is not None
         fix = ("Start it with `ollama serve` (or open the Ollama app)." if installed
                else "Install with `brew install ollama`, then `ollama serve`.")
@@ -101,7 +101,52 @@ def check_ollama(cfg: config.Config, client: httpx.Client | None = None) -> list
     else:
         checks.append(Check("Local model", FAIL, f"{wanted} not pulled",
                             f"Run `ollama pull {wanted}`."))
+    if cfg.source("images").enabled:
+        checks.append(check_image_model(cfg, names))
     return checks
+
+
+def check_image_model(cfg: config.Config, pulled: set[str]) -> Check:
+    """Optional: without it, images with little text (photos, diagrams) are passed over."""
+    wanted = cfg.local.vision_model.strip()
+    if not wanted:
+        return Check("Image model", WARN, "off ([llm.local] vision_model is empty)",
+                     "Images with little text are passed over. Set vision_model = "
+                     "\"gemma3:4b\" and pull it to describe them.")
+    names = {n.casefold() for n in pulled}              # Ollama ignores case
+    if {wanted.casefold(), wanted.casefold().removesuffix(":latest")} & names:
+        return Check("Image model", OK, wanted)
+    return Check("Image model", WARN, f"{wanted} not pulled",
+                 f"Images with little text are passed over until you run `ollama pull {wanted}` "
+                 "(about 3.3 GB for gemma3:4b).")
+
+
+def check_text_recognition(cfg: config.Config) -> Check | None:
+    """The images source reads text with a helper compiled on this Mac. Read-only: this never
+    builds it, only says whether it can be built."""
+    if not cfg.source("images").enabled:
+        return None
+    from . import ocr
+    if sys.platform != "darwin":
+        return Check("Text recognition", FAIL, "needs macOS", "Turn off [sources.images].")
+    engine = ocr.OcrEngine()
+    try:
+        built = engine.binary_path().is_file()
+    except OSError:
+        return Check("Text recognition", FAIL, "the OCR helper's source is missing",
+                     "Reinstall Hearth.")
+    if built:
+        return Check("Text recognition", OK, "Apple Vision (helper built)")
+    try:
+        tools = subprocess.run([ocr.XCODE_SELECT, "-p"], capture_output=True, timeout=10)
+        ready = Path(ocr.SWIFTC).exists() and tools.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ready = False
+    if not ready:
+        return Check("Text recognition", FAIL, "no Swift compiler",
+                     "Install Apple's Command Line Tools: `xcode-select --install`.")
+    return Check("Text recognition", OK,
+                 "Apple Vision (the helper is built on first use, about 20 s)")
 
 
 def check_disk(path: Path | None = None) -> Check:
@@ -170,5 +215,7 @@ def run_all() -> list[Check]:
     if cfg is None:
         return checks
     checks += check_ollama(cfg)
+    if (ocr_check := check_text_recognition(cfg)) is not None:
+        checks.append(ocr_check)
     checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_kb_dir(cfg)]
     return checks

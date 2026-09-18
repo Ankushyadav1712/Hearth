@@ -224,6 +224,41 @@ def test_files_reads_supported_documents(docs):
     assert float(batch.cursor) >= max(i.ts for i in batch.items)
 
 
+def test_files_leaves_icloud_only_documents_alone(docs, monkeypatch):
+    """Opening a document iCloud keeps only online would download it. A real (harmless) user
+    flag stands in for SF_DATALESS, which only iCloud can set."""
+    import stat
+    monkeypatch.setattr(files, "SF_DATALESS", stat.UF_NODUMP)
+    online = docs / "online.md"
+    online.write_text("Kept in iCloud only: reading this would download it.")
+    os.chflags(online, stat.UF_NODUMP)
+    opened = []
+    real = files.read_text
+    monkeypatch.setattr(files, "read_text", lambda p: opened.append(p.name) or real(p))
+    src = files_source(docs)
+    batch = src.read(None)
+    assert "online.md" not in {i.title for i in batch.items} and "online.md" not in opened
+    assert batch.notes == ["1 document(s) are only in iCloud, so they were left there "
+                           "(opening them would download them)."]
+    assert src.read(batch.cursor).notes == []        # told once, not every run
+
+
+def test_files_says_when_macos_blocks_a_document(docs, monkeypatch):
+    real = files.read_text
+
+    def blocked(p):
+        if p.name == "notes.txt":
+            raise PermissionError(1, "Operation not permitted")
+        return real(p)
+    monkeypatch.setattr(files, "read_text", blocked)
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    batch = files_source(docs).read(None)
+    assert "notes.txt" not in {i.title for i in batch.items}
+    [note] = batch.notes
+    assert note.startswith("1 document(s) couldn't be opened because macOS blocked access")
+    assert "iTerm" in note and "notes" not in note
+
+
 def test_files_incremental(docs):
     src = files_source(docs)
     first = src.read(None)

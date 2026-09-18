@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from . import config, pii, sources, topics, triage
@@ -27,6 +27,7 @@ class IngestResult:
     stopped_early: bool
     model_down: bool = False      # the local model failed: later steps must not run
     sources_ok: int = 0           # sources that were read successfully
+    notes: dict[str, list[str]] = field(default_factory=dict)   # per source; counts only
 
     @property
     def status(self) -> str:
@@ -52,6 +53,7 @@ def ingest(
     redactor = pii.Redactor(cfg.privacy.deny_terms)
     counters: Counter = Counter()
     errors: dict[str, str] = {}
+    notes: dict[str, list[str]] = {}
     stopped = False
     run_id = store.start_run()
     report = progress or (lambda *a: None)
@@ -75,6 +77,12 @@ def ingest(
                 errors[name] = sources.explain(e)
                 report(f"{name}: skipped — {errors[name]}", None, None)
                 continue
+            except LocalLLMError as e:
+                # A source that uses the local model while reading (images: descriptions)
+                # found it down. Its cursor stays put, and nothing later can work either.
+                errors[name] = str(e)
+                model_down = True
+                break
             except (sqlite3.ProgrammingError, sqlite3.InterfaceError):
                 raise                                # a bug in Hearth, not a bad app database
             except (sqlite3.DatabaseError, OSError, OverflowError, UnicodeError) as e:
@@ -84,6 +92,8 @@ def ingest(
                 report(f"{name}: skipped — {errors[name]}", None, None)
                 continue
             sources_ok += 1
+            if batch.notes:
+                notes[name] = list(batch.notes)
             counters[f"{name}.read"] += len(batch.items)
             report(f"{name}: {len(batch.items)} item(s) to check", None, None)
 
@@ -132,16 +142,17 @@ def ingest(
         stopped = True
         raise
     finally:
-        result = IngestResult(counters, errors, stopped, model_down, sources_ok)
+        result = IngestResult(counters, errors, stopped, model_down, sources_ok, notes)
         # Keep the reasons with the run, so "errors: 1" is never a mystery afterwards.
         store.finish_run(run_id, result.status,
-                         {**counters, "errors": len(errors), "problems": errors})
+                         {**counters, "errors": len(errors), "problems": errors,
+                          **({"notes": notes} if notes else {})})
     return result
 
 
 SOURCE_LABELS = {"files": "files", "notes": "Apple Notes", "imessage": "iMessage",
                  "whatsapp": "WhatsApp", "calendar": "Calendar", "reminders": "Reminders",
-                 "mail": "Mail"}
+                 "mail": "Mail", "images": "images"}
 
 
 def summarize(result: IngestResult, cfg: config.Config) -> list[str]:
@@ -171,6 +182,8 @@ def summarize(result: IngestResult, cfg: config.Config) -> list[str]:
                          f"`hearth sources chats {name}` and add them to include_chats.")
     for name, reason in result.errors.items():
         lines.append(f"{SOURCE_LABELS.get(name, name)}: {reason}")
+    for name, notes in result.notes.items():
+        lines += [f"{SOURCE_LABELS.get(name, name)}: {note}" for note in notes]
     if result.stopped_early:
         lines.append("Stopped at the item limit; run again to continue.")
     return lines

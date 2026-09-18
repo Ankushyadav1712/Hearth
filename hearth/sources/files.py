@@ -14,7 +14,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .. import config
-from .base import AVAILABLE, NEEDS_FDA, NOT_FOUND, Batch, Item, Source, clip
+from .base import AVAILABLE, NEEDS_FDA, NOT_FOUND, Batch, Item, Source, clip, fda_app
 
 TEXT_EXTS = {".txt", ".md", ".markdown"}
 DOC_EXTS = TEXT_EXTS | {".pdf", ".docx"}
@@ -22,6 +22,7 @@ MAX_BYTES = 25 * 1024 * 1024
 MAX_DEPTH = 3
 PDF_PAGES = 5
 MIN_CHARS = 20
+SF_DATALESS = 0x40000000    # stat flag: iCloud keeps the content online, not on this Mac
 
 SKIP_DIRS = {
     "node_modules", "__pycache__", "venv", "env", "build", "dist", "target", "Pods",
@@ -46,8 +47,13 @@ def _skip_dir(name: str) -> bool:
     )
 
 
-def walk(root: Path, max_depth: int = MAX_DEPTH):
-    """Yield (path, stat) for candidate documents under root."""
+def walk(root: Path, max_depth: int = MAX_DEPTH, exts: frozenset[str] | set[str] = DOC_EXTS,
+         max_bytes: int = MAX_BYTES, cloud_only: list | None = None):
+    """Yield (path, stat) for candidate files with one of `exts` under root.
+
+    Files iCloud keeps only online ("Optimize Mac Storage") are never yielded: opening one
+    would download it. They're appended to `cloud_only` instead, when a list is given.
+    """
     stack = [(root, 0)]
     while stack:
         folder, depth = stack.pop()
@@ -66,13 +72,48 @@ def walk(root: Path, max_depth: int = MAX_DEPTH):
                     continue
                 if not e.is_file(follow_symlinks=False) or e.name.startswith((".", "~$")):
                     continue
-                if Path(e.name).suffix.lower() not in DOC_EXTS:
+                if Path(e.name).suffix.lower() not in exts:
                     continue
                 st = e.stat(follow_symlinks=False)
-                if 0 < st.st_size <= MAX_BYTES:
-                    yield Path(e.path), st
+                if not 0 < st.st_size <= max_bytes:
+                    continue
+                if getattr(st, "st_flags", 0) & SF_DATALESS:
+                    if cloud_only is not None:
+                        cloud_only.append((Path(e.path), st))
+                    continue
+                yield Path(e.path), st
             except OSError:
                 continue
+
+
+def pass_cloud_only(times, since: float | None, final: float | None,
+                    complete: bool) -> tuple[float | None, int]:
+    """Files iCloud keeps online are passed over like files that were read, so each is
+    mentioned once rather than every run; downloading one later changes its ctime, and then it
+    is read. Returns the cursor (moved past them when every newer local file was handled) and
+    how many were passed over."""
+    fresh = [t for t in times if since is None or t > since]
+    if complete and fresh:
+        final = max(fresh) if final is None else max(final, *fresh)
+    return final, sum(final is not None and t <= final for t in fresh)
+
+
+def cloud_note(count: int, noun: str) -> list[str]:
+    """The run-summary line for files left in iCloud (counts only)."""
+    if not count:
+        return []
+    return [f"{count} {noun}(s) are only in iCloud, so they were left there "
+            "(opening them would download them)."]
+
+
+def blocked_note(count: int, noun: str) -> list[str]:
+    """The run-summary line for files macOS wouldn't let Hearth open (counts only). They're
+    passed over, so the fix is worth saying plainly."""
+    if not count:
+        return []
+    return [f"{count} {noun}(s) couldn't be opened because macOS blocked access to them. If "
+            f"that's unexpected, turn on Full Disk Access for {fda_app()} in System Settings → "
+            "Privacy & Security."]
 
 
 def read_text(path: Path) -> str:
@@ -146,34 +187,43 @@ class FilesSource(Source):
             return AVAILABLE
         return NEEDS_FDA if NEEDS_FDA in states else NOT_FOUND
 
-    def candidates(self) -> list[tuple[Path, float]]:
+    def candidates(self, cloud_only: list | None = None) -> list[tuple[Path, float]]:
         seen: dict[Path, float] = {}
         for root in self.roots:
-            for path, st in walk(root):
+            for path, st in walk(root, cloud_only=cloud_only):
                 seen[path] = changed_at(st)
         return list(seen.items())
 
     def read(self, cursor: str | None) -> Batch:
-        files = self.candidates()
-        if not files:
-            return Batch([], cursor)
-        if cursor is None:
+        cloud: list[tuple[Path, os.stat_result]] = []
+        files = self.candidates(cloud)
+        since = None if cursor is None else float(cursor)
+        if since is None:
             # First run: the newest files matter most. The cursor jumps to the newest
             # timestamp, so older files beyond the cap are intentionally never read.
             chosen = sorted(files, key=lambda f: f[1], reverse=True)[: self.limit]
-            new_cursor = max(t for _, t in files)
+            new_cursor = max((t for _, t in files), default=None)
+            complete = True
         else:
-            since = float(cursor)
             fresh = sorted((f for f in files if f[1] > since), key=lambda f: f[1])
             chosen = fresh[: self.limit]
             new_cursor = chosen[-1][1] if chosen else since
+            complete = len(fresh) <= self.limit
+        times = {(st.st_dev, st.st_ino): changed_at(st) for _, st in cloud}.values()
+        new_cursor, left = pass_cloud_only(times, since, new_cursor, complete)
+        notes = cloud_note(left, "document")
+        if new_cursor is None:
+            return Batch([], cursor, notes)
 
-        items = []
+        items, blocked = [], 0
         for path, changed in chosen:
             try:
                 text = _tidy(read_text(path))
+            except PermissionError:
+                blocked += 1             # macOS privacy protection: said in the summary
+                continue
             except OSError:
-                continue                 # unreadable (permissions, vanished): skip just this file
+                continue                 # unreadable (vanished, broken): skip just this file
             if len(text) < MIN_CHARS:
                 continue
             items.append(Item(
@@ -185,4 +235,4 @@ class FilesSource(Source):
                 ts=changed,
                 meta={"path": str(path), "ext": path.suffix.lower()},
             ))
-        return Batch(items, repr(new_cursor))
+        return Batch(items, repr(new_cursor), notes + blocked_note(blocked, "document"))

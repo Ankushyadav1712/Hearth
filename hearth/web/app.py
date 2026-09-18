@@ -161,7 +161,10 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
                 except ValueError:
                     counters = {}
                 problems = counters.pop("problems", {}) if isinstance(counters, dict) else {}
-                row["problems"] = "; ".join(f"{k}: {v}" for k, v in problems.items())
+                notes = counters.pop("notes", {}) if isinstance(counters, dict) else {}
+                row["problems"] = "; ".join(
+                    [f"{k}: {v}" for k, v in problems.items()]
+                    + [f"{k}: {n}" for k, ns in notes.items() for n in ns])
                 row["counters"] = json.dumps(counters)
         return rows
 

@@ -68,6 +68,7 @@ class Item:
 class Batch:
     items: list[Item]
     cursor: str | None        # store this and pass it back next run
+    notes: list[str] = field(default_factory=list)   # for the run summary: counts, never content
 
 
 class SourceUnavailable(RuntimeError):
