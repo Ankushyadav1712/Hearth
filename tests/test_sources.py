@@ -87,7 +87,7 @@ def test_open_copy_missing(tmp_path):
 
 # --- chats windowing & opt-in ---------------------------------------------------------------
 
-def test_windows_split_on_gap_and_size():
+def test_short_check_ins_merge_across_a_gap():
     chat = chats.Chat("c1", "Sam", ("+15551234567",), False)
     msgs = [
         chats.Message(1, NOW - 10 * HOUR, "Sam", "hi"),
@@ -95,12 +95,28 @@ def test_windows_split_on_gap_and_size():
         chats.Message(3, NOW - HOUR, "Sam", "later " + "x" * 50),
         chats.Message(4, NOW - HOUR + 5, "Sam", "   "),
     ]
+    [item] = chats.windows("imessage", chat, msgs)
+    assert item.text.startswith("Sam: hi\nMe: hey\nSam: later")
+    assert item.key == "c1:1" and item.meta["messages"] == 3
+    assert item.title.startswith("Chat with Sam on ")
+
+
+def test_substantial_conversations_split_on_a_gap():
+    chat = chats.Chat("c1", "Sam", (), False)
+    long = "planning details " * 40                       # ~680 chars
+    msgs = [
+        chats.Message(1, NOW - 10 * HOUR, "Sam", long),
+        chats.Message(2, NOW - HOUR, "Me", "new topic"),
+    ]
     items = chats.windows("imessage", chat, msgs)
-    assert len(items) == 2
-    assert items[0].text == "Sam: hi\nMe: hey"
-    assert items[0].key == "c1:1" and items[1].key == "c1:3"
-    assert items[0].title.startswith("Chat with Sam on ")
-    assert items[1].meta["messages"] == 1
+    assert [i.key for i in items] == ["c1:1", "c1:2"]
+
+
+def test_windows_never_span_more_than_three_days():
+    chat = chats.Chat("c1", "Sam", (), False)
+    msgs = [chats.Message(i, NOW + i * 86400, "Sam", "ok") for i in range(5)]
+    items = chats.windows("imessage", chat, msgs)
+    assert len(items) == 2 and items[0].meta["messages"] == 4
 
 
 def test_windows_cap_messages_and_long_messages():
@@ -504,7 +520,7 @@ def test_whatsapp_incremental(wa_db):
 def test_whatsapp_list_chats_and_number_opt_in(wa_db):
     rows = wa_source(["+1 555 000 1111"], wa_db).list_chats()
     summary = {c.name: (n, inc) for c, n, inc in rows}
-    assert summary["15550001111"] == (1, True)
+    assert summary["+15550001111"] == (1, True)
     assert summary["Sam"] == (3, False)
 
 
@@ -562,3 +578,76 @@ def test_cli_sources_needs_fda_hint(capsys, hearth_home):
     finally:
         path.chmod(0o600)
     assert "Full Disk Access" in capsys.readouterr().err
+
+
+def test_whatsapp_real_world_session_and_message_types(tmp_path):
+    """Types seen in a real ChatStorage.sqlite: communities are groups; Status stories,
+    Channels and broadcast lists are not conversations; link messages carry text."""
+    db = make_whatsapp(tmp_path / "wa.sqlite", [
+        {"id": 1, "jid": "15551234567@s.whatsapp.net", "name": "Sam"},
+        {"id": 2, "jid": "12036@g.us", "name": "Neighbours", "type": 4},
+        {"id": 3, "jid": "status@broadcast", "name": "Status", "type": 3},
+        {"id": 4, "jid": "1203@newsletter", "name": "Tech News", "type": 5},
+        {"id": 5, "jid": "123@broadcast", "name": "Party list", "type": 2},
+        {"id": 6, "jid": "987654321012345@lid", "name": "Priya"},
+    ], [
+        {"id": 1, "chat": 1, "ts": NOW - HOUR, "text": "see https://example.com/menu", "type": 7},
+        {"id": 2, "chat": 1, "ts": NOW - HOUR + 5, "text": "Sam added Priya", "type": 6},
+        {"id": 3, "chat": 2, "ts": NOW - HOUR, "text": "Bin day moved to Tuesday"},
+        {"id": 4, "chat": 3, "ts": NOW - HOUR, "text": "story text"},
+        {"id": 5, "chat": 4, "ts": NOW - HOUR, "text": "channel post"},
+        {"id": 6, "chat": 5, "ts": NOW - HOUR, "text": "broadcast"},
+        {"id": 7, "chat": 6, "ts": NOW - HOUR, "text": "Coffee tomorrow?"},
+    ])
+    everything = ["Sam", "Neighbours", "Status", "Tech News", "Party list", "Priya"]
+    src = whatsapp.WhatsAppSource(src_cfg(enabled=True, include_chats=everything), path=db,
+                                  contacts=Contacts({}))
+    names = {c.name: c.is_group for c, _, _ in src.list_chats()}
+    assert names == {"Sam": False, "Neighbours": True, "Priya": False}
+
+    by_chat = {i.meta["chat"]: i for i in src.read(None).items}
+    assert set(by_chat) == {"Sam", "Neighbours", "Priya"}
+    assert by_chat["Sam"].text == "Sam: see https://example.com/menu"   # link kept, notice not
+    assert by_chat["Neighbours"].meta["group"] is True
+
+
+@pytest.mark.parametrize("jid, shown", [
+    ("15551234567@s.whatsapp.net", "+15551234567"),
+    ("987654321012345@lid", "WhatsApp user"),
+    ("", "WhatsApp user"),
+    (None, "WhatsApp user"),
+])
+def test_whatsapp_display_id(jid, shown):
+    assert whatsapp.display_id(jid) == shown
+
+
+def test_unnamed_senders_are_redactable(tmp_path):
+    """A bare digit run is not treated as a phone number by the redactor, so unnamed senders
+    must be shown in a form it recognises."""
+    from hearth import pii
+
+    db = make_whatsapp(tmp_path / "wa.sqlite",
+                       [{"id": 1, "jid": "1203@g.us", "name": "Club", "group": True}],
+                       [{"id": 1, "chat": 1, "ts": NOW - HOUR, "text": "hello",
+                         "from": "15552223333@s.whatsapp.net"}])
+    src = whatsapp.WhatsAppSource(src_cfg(enabled=True, include_chats=["Club"]), path=db,
+                                  contacts=Contacts({}))
+    [item] = src.read(None).items
+    assert item.text == "+15552223333: hello"
+    assert pii.Redactor().redact(item.text).text == "[PHONE_1]: hello"
+
+
+def test_whatsapp_mentions_become_names(tmp_path):
+    db = make_whatsapp(
+        tmp_path / "wa.sqlite",
+        [{"id": 1, "jid": "1203@g.us", "name": "Club", "group": True}],
+        [{"id": 1, "chat": 1, "ts": NOW - HOUR, "member": 10,
+          "text": "congrats @987654321012345 and @15552223333, ping @111222333444555"}],
+        members=[{"id": 10, "jid": "15556667777@s.whatsapp.net", "name": "Alex"},
+                 {"id": 11, "jid": "987654321012345@lid", "name": "Priya"}],
+        push={"15552223333@s.whatsapp.net": "Jo"},
+    )
+    src = whatsapp.WhatsAppSource(src_cfg(enabled=True, include_chats=["Club"]), path=db,
+                                  contacts=Contacts({}))
+    [item] = src.read(None).items
+    assert item.text == "Alex: congrats @Priya and @Jo, ping @WhatsApp user"

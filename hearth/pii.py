@@ -152,6 +152,9 @@ DETECTORS: tuple[Detector, ...] = (
     _d("IP", r"\b(?:\d{1,3}\.){3}\d{1,3}\b", _ip_ok),
     _d("IP", r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){2,7}(?::|[0-9a-f]{1,4})(?:[0-9a-f:]*)(?![\w:])",
        lambda v: ":" in v and v.count(":") >= 2 and _ip_ok(v) and not re.fullmatch(r"[\d:]+", v)),
+    # Indian mobile numbers are often typed with no "+91" and no spaces: 10 digits starting
+    # 6-9, optionally prefixed by 91 or 0. Unix timestamps (starting 1) are unaffected.
+    _d("PHONE", r"(?<![\w+@])(?:91|0)?[6-9]\d{9}(?!\w)"),
     _d("PHONE", r"(?<![\w+])\+?\(?\d[\d\s().-]{6,18}\d(?!\w)", _phone_ok),
 )
 
