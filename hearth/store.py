@@ -17,7 +17,7 @@ from typing import Any, Iterator
 
 from . import config
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS items (
@@ -105,8 +105,16 @@ CREATE TABLE IF NOT EXISTS kb_notes (
 );
 """
 
+SCHEMA_V3 = """
+CREATE TABLE IF NOT EXISTS topic_aliases (
+    alias       TEXT PRIMARY KEY,          -- canonical() form of a merged topic name
+    canonical   TEXT NOT NULL,             -- the broad theme it now belongs to
+    created_at  REAL NOT NULL
+);
+"""
+
 # MIGRATIONS[n] upgrades a database from version n-1 to n.
-MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2}
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3}
 
 
 class Store:
@@ -265,6 +273,26 @@ class Store:
     def mark_kb_deleted(self, path: str) -> None:
         with self.tx():
             self.conn.execute("UPDATE kb_notes SET deleted=1 WHERE path=?", (path,))
+
+    # --- topic aliases (merges are stored, items are never rewritten) ---------------------
+
+    def topic_aliases(self) -> dict[str, str]:
+        return {r["alias"]: r["canonical"]
+                for r in self.conn.execute("SELECT alias, canonical FROM topic_aliases")}
+
+    def set_topic_aliases(self, mapping: dict[str, str]) -> None:
+        now = time.time()
+        with self.tx():
+            self.conn.executemany(
+                "INSERT INTO topic_aliases (alias, canonical, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical, "
+                "created_at=excluded.created_at",
+                [(alias, canonical, now) for alias, canonical in mapping.items()],
+            )
+
+    def clear_topic_aliases(self) -> int:
+        with self.tx():
+            return self.conn.execute("DELETE FROM topic_aliases").rowcount
 
     # --- cards ----------------------------------------------------------------------------
 

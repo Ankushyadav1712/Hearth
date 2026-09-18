@@ -124,6 +124,22 @@ It's an Obsidian vault if you want one. **You own every note:**
 - Remove the markers and the note is entirely yours.
 - Delete a note and it is never recreated (`hearth kb --restore` brings deleted notes back).
 
+**Too many small topics?** A small model tends to invent a new topic for almost every item.
+New items are now offered your existing topics so they get grouped, and older ones can be folded
+into a few broad themes:
+
+```sh
+.venv/bin/hearth kb topics             # how many topics, and how many hold a single item
+.venv/bin/hearth kb regroup            # ask the local model for broad themes (changes nothing)
+.venv/bin/hearth kb regroup --show     # look at the saved proposal again
+.venv/bin/hearth kb regroup --apply    # apply it
+.venv/bin/hearth kb regroup --reset    # undo every merge
+```
+
+Merges are stored as aliases — items are never rewritten. Old topic notes you never edited
+move to a hidden `.archive` folder (restored by `--reset`); notes you did edit stay, with a
+"merged into" link.
+
 ### Cards and actions
 
 ```sh

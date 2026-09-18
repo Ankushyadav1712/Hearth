@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Callable
 
-from . import config, pii, sources, triage
+from . import config, pii, sources, topics, triage
 from .llm import LocalLLMError
 from .store import Store
 
@@ -56,6 +56,9 @@ def ingest(
     report = progress or (lambda *a: None)
 
     enabled = source_map if source_map is not None else sources.build(cfg)
+    # Existing topics are offered to triage so it groups new items instead of inventing a
+    # fresh topic for each one; new topics join the list as they appear.
+    known_topics = topics.known(store)
     model_down = False
     sources_ok = 0
     try:
@@ -84,7 +87,8 @@ def ingest(
                     stopped = True
                     break
                 try:
-                    outcome = triage.triage(item, model, redactor, cfg.profile.names)
+                    outcome = triage.triage(item, model, redactor, cfg.profile.names,
+                                            known_topics)
                 except LocalLLMError as e:
                     errors[name] = str(e)
                     finished = False
@@ -101,6 +105,9 @@ def ingest(
                     people=outcome.people,
                     ts=item.ts,
                 )
+                for topic in outcome.topics:
+                    if topic not in known_topics and len(known_topics) < topics.KNOWN_FOR_TRIAGE:
+                        known_topics.append(topic)
                 counters["processed"] += 1
                 counters[f"{name}.new"] += 1
                 counters[outcome.verdict] += 1

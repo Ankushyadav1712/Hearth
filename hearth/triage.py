@@ -26,7 +26,7 @@ KEEP, JUNK, SENSITIVE = "keep", "junk", "sensitive"
 
 MAX_TITLE = 80
 MAX_SUMMARY = 700
-MAX_TOPICS = 3
+MAX_TOPICS = 2
 MAX_PEOPLE = 6
 
 SCHEMA = {
@@ -65,8 +65,10 @@ If "keep", fill in:
 when (copy dates exactly as written and never add a year the item doesn't state), where, \
 decisions, and anything still to do. Never copy phone \
 numbers, emails, addresses, account numbers or codes.
-- topics: 1 to 3 lasting themes this belongs to, as short folder-style names such as \
-"Lisbon Trip", "Job Search", "Family", "Fitness". Never dates, times, or vague words like \
+- topics: 1 or 2 broad, lasting areas of the user's life this belongs to, as short \
+folder-style names such as "Job Search", "College", "Family", "Fitness", "Lisbon Trip". If the \
+item lists existing topics, REUSE one of them whenever it fits, spelled exactly the same; only \
+create a new topic when none fits. Never dates, times, one-off events, or vague words like \
 "Chat", "Message", "Dinner", "Plans".
 - people: names of the other people involved. Never the user and never "Me".
 If "junk" or "sensitive": title and summary are "", topics and people are [].
@@ -117,13 +119,15 @@ def describe(item: Item) -> str:
     return f'a chat between the user ("Me") and {chat}'
 
 
-def user_prompt(item: Item) -> str:
+def user_prompt(item: Item, known_topics: Iterable[str] = ()) -> str:
     date = time.strftime("%Y-%m-%d", time.localtime(item.ts))
+    known = ", ".join(known_topics)
     return (
         f"Item type: {describe(item)}\n"
         f"Title: {item.title}\n"
         f"Date: {date}\n"
-        f"-----\n{item.text}\n-----\n"
+        + (f"Existing topics (reuse one if it fits): {known}\n" if known else "")
+        + f"-----\n{item.text}\n-----\n"
         "Return the JSON for this item."
     )
 
@@ -207,11 +211,11 @@ def strip_invented_years(text: str, source: str) -> str:
 
 
 def triage(item: Item, model: JsonModel, redactor: pii.Redactor,
-           self_names: Iterable[str] = ()) -> Outcome:
+           self_names: Iterable[str] = (), known_topics: Iterable[str] = ()) -> Outcome:
     if redactor.denied_term(f"{item.title}\n{item.text}") is not None:
         return Outcome(SENSITIVE, reason="deny-term")
 
-    outcome = parse(model.chat_json(SYSTEM, user_prompt(item), SCHEMA))
+    outcome = parse(model.chat_json(SYSTEM, user_prompt(item, known_topics), SCHEMA))
     if outcome.verdict != KEEP:
         return outcome
 
