@@ -37,6 +37,7 @@ class RunState:
     lines: list[str] = field(default_factory=list)
     finished_at: float = 0.0
     error: str = ""
+    summary: str = ""          # one line shown after a run: what happened, in plain words
 
     def note(self, line: str) -> None:
         self.lines.append(line)
@@ -92,7 +93,8 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             "sources": {name: {"enabled": cfg.source(name).enabled, "status": src.status()}
                         for name, src in sources.build(cfg, include_disabled=True).items()},
             "run": {"running": state.running, "step": state.step, "lines": state.lines[-40:],
-                    "error": state.error, "finished_at": state.finished_at},
+                    "error": state.error, "finished_at": state.finished_at,
+                    "summary": state.summary},
         }
 
     @app.get("/api/cards")
@@ -170,10 +172,13 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             return JSONResponse({"ok": False, "error": "a run is already in progress"},
                                 status_code=409)
         state.running, state.error, state.lines, state.step = True, "", [], "starting"
+        state.summary = ""
         threading.Thread(target=_run, args=(wanted,), daemon=True).start()
         return {"ok": True}
 
     def _run(wanted: list[str]) -> None:
+        summary: list[str] = []
+        nothing_new = False
         try:
             model = model_factory()
             with Store() as s:
@@ -184,25 +189,30 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
                         progress=lambda msg, item, out: state.note(
                             msg if item is None else
                             (f"kept: {out.title}" if out.verdict == "keep" else f"({out.verdict})")))
-                    state.note(f"kept {result.counters['keep']}, "
-                               f"junk {result.counters['junk']}, "
-                               f"sensitive {result.counters['sensitive']}")
-                    for name, err in result.errors.items():
-                        state.note(f"{name}: {err}")
+                    summary = pipeline.summarize(result, cfg)
+                    for line in summary:
+                        state.note(line)
                     if result.model_down:
                         state.error = "the local model is unavailable"
                         state.note("stopped: " + state.error)
                         return
+                    nothing_new = not result.counters["processed"]
                 if "kb" in wanted:
                     state.step = "updating the knowledge base"
                     built = kb.build(cfg, s, model, progress=state.note)
                     state.note(f"{len(built.written)} note(s) written")
                 if "cards" in wanted:
-                    state.step = "looking for things worth doing"
-                    made = cards.make(cfg, s, model)
-                    state.note(f"{len(made.created)} new card(s)")
-                    for reason in made.dropped:
-                        state.note(f"dropped: {reason}")
+                    if nothing_new:
+                        # Asking again about unchanged items only produces duplicates.
+                        summary.append("No new cards (nothing new to look at).")
+                    else:
+                        state.step = "looking for things worth doing"
+                        made = cards.make(cfg, s, model)
+                        summary.append(f"{len(made.created)} new card(s)." if made.created
+                                       else "No new cards this time.")
+                        for reason in made.dropped:
+                            state.note(f"dropped: {reason}")
+                    state.note(summary[-1])
         except (LocalLLMError, EgressRefused, CloudError) as e:
             state.error = str(e)
             state.note(f"stopped: {e}")
@@ -210,6 +220,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             state.error = f"{type(e).__name__}: {e}"
             state.note(state.error)
         finally:
+            state.summary = " ".join(summary)
             state.running = False
             state.step = ""
             state.finished_at = time.time()

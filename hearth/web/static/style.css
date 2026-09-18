@@ -26,7 +26,7 @@ h1::before { content: "◍ "; color: var(--accent); }
 .summary { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 13px; }
 .summary b { color: var(--ink); font-weight: 600; }
 .run { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-#run-step { color: var(--muted); font-size: 13px; }
+#run-step { color: var(--muted); font-size: 13px; max-width: 60ch; }
 
 nav { display: flex; gap: 4px; padding: 10px max(16px, env(safe-area-inset-left)) 0;
       overflow-x: auto; }
