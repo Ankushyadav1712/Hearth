@@ -113,6 +113,15 @@ def describe(item: Item) -> str:
         return "a document from the user's files"
     if item.kind == "note":
         return "a note the user wrote"
+    if item.kind == "event":
+        when = item.meta.get("when", "")
+        return f"an event in the user's calendar{f' ({when})' if when else ''}"
+    if item.kind == "reminder":
+        state = "completed" if item.meta.get("completed") else "open"
+        return f"a reminder (to-do) the user wrote, {state}"
+    if item.kind == "email":
+        direction = "sent by the user" if item.meta.get("sent") else "received by the user"
+        return f"an email {direction}"
     chat = item.meta.get("chat", "someone")
     if item.meta.get("group"):
         return f'a group chat named "{chat}"; lines starting with "Me:" were written by the user'

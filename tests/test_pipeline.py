@@ -235,3 +235,50 @@ def test_summary_mentions_limit(store):
     result = run(store, {"files": ListSource("files", [mk("a"), mk("b")])}, FakeModel(keep()),
                  limit=1)
     assert pipeline.summarize(result, config.load())[-1].startswith("Stopped at the item limit")
+
+
+def test_unexpected_database_error_names_only_its_type(store):
+    """A sqlite error message can quote the row's own text; only the type may be kept."""
+    import sqlite3 as _sqlite3
+    broken = ListSource("mail", [], error=_sqlite3.OperationalError(
+        "Could not decode column 'body' with text 'passcode 918273'"))
+    files = ListSource("files", [mk("a")])
+    result = run(store, {"mail": broken, "files": files}, FakeModel(keep()))
+    assert result.errors == {"mail": "could not be read (OperationalError)"}
+    assert result.counters["keep"] == 1 and result.status == "partial"
+    assert "918273" not in store.recent("runs")[0]["counters"]
+
+
+def test_item_with_corrupt_date_is_skipped_not_fatal(store):
+    bad = Item("files", "bad", "file", "t", "text", float("1e300"))
+    good = mk("good")
+    result = run(store, {"files": ListSource("files", [bad, good])}, FakeModel(keep()))
+    assert result.counters["unusable"] == 1 and result.counters["keep"] == 1
+    assert result.status == "ok"
+
+
+def test_hearths_own_database_errors_are_not_disguised(store, monkeypatch):
+    import sqlite3 as _sqlite3
+
+    def broken(name):
+        raise _sqlite3.DatabaseError("database disk image is malformed")
+    monkeypatch.setattr(store, "get_pointer", broken)
+    with pytest.raises(_sqlite3.DatabaseError):
+        run(store, {"files": ListSource("files", [mk("a")])}, FakeModel(keep()))
+
+
+def test_programming_errors_surface(store):
+    import sqlite3 as _sqlite3
+    buggy = ListSource("notes", [], error=_sqlite3.ProgrammingError("bindings"))
+    with pytest.raises(_sqlite3.ProgrammingError):
+        run(store, {"notes": buggy}, FakeModel(keep()))
+
+
+def test_unchanged_item_gets_its_new_date_without_being_judged_again(store):
+    first = Item("calendar", "series", "event", "Standup", "Repeats: daily, 09:00", 1000.0)
+    run(store, {"calendar": ListSource("calendar", [first])}, FakeModel(keep()))
+    moved = Item("calendar", "series", "event", "Standup", "Repeats: daily, 09:00", 2000.0)
+    model = FakeModel(keep())
+    result = run(store, {"calendar": ListSource("calendar", [moved])}, model)
+    assert model.calls == [] and result.counters["unchanged"] == 1
+    assert store.conn.execute("SELECT ts FROM items").fetchone()[0] == 2000.0

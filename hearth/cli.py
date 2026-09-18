@@ -485,7 +485,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
                   "([schedule] require_ac_power = false to change that).")
         print("  If the Mac is asleep then, macOS runs it at the next wake. "
               "Hearth never wakes your Mac.")
-        protected = [n for n in ("notes", "imessage", "whatsapp") if cfg.source(n).enabled]
+        protected = [n for n in config.PROTECTED_SOURCES if cfg.source(n).enabled]
         if protected:
             from pathlib import Path
             print(f"\n  Important: the nightly job runs as the Python app, not your terminal. For "

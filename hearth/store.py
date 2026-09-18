@@ -117,6 +117,11 @@ CREATE TABLE IF NOT EXISTS topic_aliases (
 MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3}
 
 
+# When an item became "news": its own date, but never later than when Hearth read it. Upcoming
+# events and future due dates must not rank as the newest things in someone's life.
+RECENCY = "MIN(COALESCE(ts, processed_at), processed_at)"
+
+
 class Store:
     def __init__(self, path: Path | None = None):
         self.path = path or config.db_path()
@@ -178,6 +183,13 @@ class Store:
 
     # --- items ----------------------------------------------------------------------------
 
+    def refresh_ts(self, source: str, source_key: str, ts: float | None) -> None:
+        """Update only an item's date (e.g. a series' next occurrence) when its text is
+        unchanged, so it isn't judged again just because the calendar moved on."""
+        with self.tx():
+            self.conn.execute("UPDATE items SET ts=? WHERE source=? AND source_key=? "
+                              "AND (ts IS NOT ? )", (ts, source, source_key, ts))
+
     def seen_hash(self, source: str, source_key: str) -> str | None:
         row = self.conn.execute(
             "SELECT content_hash FROM items WHERE source=? AND source_key=?", (source, source_key)
@@ -220,15 +232,24 @@ class Store:
             )
 
     def kept_items(self, *, since: float | None = None, pending_kb: bool = False) -> list[dict]:
-        sql = "SELECT * FROM items WHERE verdict='keep'"
+        """Kept items, oldest first by recency (see RECENCY): an upcoming event or a reminder
+        due next month counts as recent from when Hearth read it, not as the newest item."""
+        sql = f"SELECT *, {RECENCY} AS recency FROM items WHERE verdict='keep'"
         args: list[Any] = []
         if since is not None:
-            sql += " AND COALESCE(ts, processed_at) >= ?"
+            sql += f" AND {RECENCY} >= ?"
             args.append(since)
         if pending_kb:
             sql += " AND in_kb=0"
-        sql += " ORDER BY COALESCE(ts, processed_at)"
+        sql += f" ORDER BY {RECENCY}, id"
         return [_item(r) for r in self.conn.execute(sql, args)]
+
+    def upcoming_items(self, after: float, limit: int) -> list[dict]:
+        """Kept items dated in the future (events, due reminders), nearest first."""
+        rows = self.conn.execute(
+            f"SELECT *, {RECENCY} AS recency FROM items WHERE verdict='keep' AND ts > ? "
+            "ORDER BY ts, id LIMIT ?", (after, limit))
+        return [_item(r) for r in rows]
 
     def mark_in_kb(self, ids: list[int]) -> None:
         with self.tx():

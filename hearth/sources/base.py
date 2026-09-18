@@ -31,6 +31,15 @@ def apple_time(value: float | int | None) -> float | None:
     return v + APPLE_EPOCH
 
 
+# Year 1 .. 9999: outside that a date can't even be formatted, so it is certainly corrupt.
+MIN_TS, MAX_TS = -62135596800, 253402300799
+
+
+def sane_ts(value) -> bool:
+    return (isinstance(value, (int, float)) and value == value      # not NaN
+            and MIN_TS < value < MAX_TS)
+
+
 def to_apple_time(unix: float) -> float:
     return unix - APPLE_EPOCH
 

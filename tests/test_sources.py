@@ -675,3 +675,24 @@ def test_explain_messages(monkeypatch):
     fda = base.explain(base.SourceUnavailable(base.NEEDS_FDA, "/a.db"))
     assert fda.startswith("needs Full Disk Access") and "iTerm" in fda and "restart" in fda
     assert base.explain(base.SourceUnavailable(base.NOT_FOUND, "/a.db")) == "not found: /a.db"
+
+
+# --- shared defences (from the review of the Calendar/Reminders/Mail sources) -----------------
+
+def test_open_copy_survives_invalid_utf8(tmp_path):
+    db = tmp_path / "x.sqlite"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (v TEXT)")
+    conn.execute("INSERT INTO t VALUES (CAST('ok ' || X'FF' AS TEXT))")
+    conn.commit()
+    conn.close()
+    with open_copy(db) as c:
+        assert c.execute("SELECT v FROM t").fetchone()[0] == "ok �"
+
+
+def test_every_source_is_registered_and_off_by_default():
+    assert set(sources.REGISTRY) == set(config.SOURCE_NAMES)
+    cfg = config.load()
+    assert [n for n in config.SOURCE_NAMES if cfg.source(n).enabled] == ["files"]
+    for name in ("calendar", "reminders", "mail"):
+        assert name in config.PROTECTED_SOURCES
