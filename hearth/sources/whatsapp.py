@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -12,13 +13,47 @@ from .contacts import Contacts
 from .sqlite_copy import columns, has_table, open_copy
 
 DB = "Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"
-TEXT_MESSAGE = 0
-GROUP_SESSION = 1
+# ZSESSIONTYPE values seen in real databases. Only real conversations are read: broadcast lists
+# (2), Status stories (3) and Channels (5) are not chats with people.
+DIRECT_SESSION = 0
+GROUP_SESSIONS = {1, 4}          # 1 = group, 4 = community group
+CHAT_SESSIONS = {DIRECT_SESSION, *GROUP_SESSIONS}
+
+# ZMESSAGETYPE values that carry conversation text: 0 = text, 7 = text with a link. Others are
+# media, system notices ("X added Y"), calls, deletions and so on.
+TEXT_MESSAGE_TYPES = (0, 7)
 MAX_MESSAGES = 100_000
 
 
 def _jid_number(jid: str | None) -> str:
     return (jid or "").split("@", 1)[0]
+
+
+def display_id(jid: str | None) -> str:
+    """How to show someone we have no name for.
+
+    Phone JIDs become "+<digits>" so the redactor recognises them as phone numbers (a bare digit
+    run is deliberately not redacted, to spare order numbers and timestamps). "@lid" JIDs are
+    WhatsApp's privacy IDs, not phone numbers, and carry no meaning for a reader.
+    """
+    jid = jid or ""
+    number = _jid_number(jid)
+    if jid.endswith("@lid") or not number.isdigit():
+        return "WhatsApp user"
+    return f"+{number}"
+
+
+MENTION_RE = re.compile(r"@(\d{7,15})\b")
+
+
+def resolve_mentions(text: str, names: dict[str, str]) -> str:
+    """WhatsApp stores "@mentions" as the mentioned person's numeric ID. Show a name instead,
+    or a neutral label, so no identifier reaches triage or the knowledge base."""
+    def swap(m: re.Match) -> str:
+        digits = m.group(1)
+        name = names.get(digits)
+        return f"@{name}" if name else "@WhatsApp user"
+    return MENTION_RE.sub(swap, text)
 
 
 class WhatsAppSource(Source):
@@ -45,14 +80,16 @@ class WhatsAppSource(Source):
         for r in conn.execute(
             "SELECT Z_PK, ZCONTACTJID, ZPARTNERNAME, ZSESSIONTYPE FROM ZWACHATSESSION"
         ):
+            if r["ZSESSIONTYPE"] not in CHAT_SESSIONS:
+                continue
             jid = r["ZCONTACTJID"] or str(r["Z_PK"])
             number = _jid_number(jid)
-            name = r["ZPARTNERNAME"] or self.contacts.name(number) or number
+            name = r["ZPARTNERNAME"] or self.contacts.name(number) or display_id(jid)
             chats[r["Z_PK"]] = Chat(
                 key=jid,
                 name=name,
                 identifiers=(jid, number),
-                is_group=r["ZSESSIONTYPE"] == GROUP_SESSION,
+                is_group=r["ZSESSIONTYPE"] in GROUP_SESSIONS,
             )
         return chats
 
@@ -83,6 +120,12 @@ class WhatsAppSource(Source):
             chats = self._chats(conn)
             push = self._push_names(conn)
             has_members = has_table(conn, "ZWAGROUPMEMBER")
+            mention_names = {_jid_number(jid): name for jid, name in push.items()}
+            if has_members:
+                for jid, name in conn.execute(
+                        "SELECT ZMEMBERJID, ZCONTACTNAME FROM ZWAGROUPMEMBER "
+                        "WHERE ZCONTACTNAME IS NOT NULL"):
+                    mention_names[_jid_number(jid)] = name
             member_join = (
                 "LEFT JOIN ZWAGROUPMEMBER g ON g.Z_PK = m.ZGROUPMEMBER" if has_members else ""
             )
@@ -91,7 +134,7 @@ class WhatsAppSource(Source):
                 else "NULL AS member_jid, NULL AS member_name"
             )
             type_filter = (
-                f"AND COALESCE(m.ZMESSAGETYPE, 0) = {TEXT_MESSAGE}"
+                f"AND COALESCE(m.ZMESSAGETYPE, 0) IN {TEXT_MESSAGE_TYPES}"
                 if "ZMESSAGETYPE" in columns(conn, "ZWAMESSAGE") else ""
             )
             for pk, chat in chats.items():
@@ -119,10 +162,10 @@ class WhatsAppSource(Source):
                         jid = r["member_jid"] or r["ZFROMJID"]
                         sender = (r["member_name"] or push.get(jid)
                                   or self.contacts.name(_jid_number(jid))
-                                  or _jid_number(jid) or "Unknown")
+                                  or display_id(jid))
                     else:
                         sender = chat.name
                     msgs.append(Message(r["Z_PK"], apple_time(r["ZMESSAGEDATE"]), sender,
-                                        r["ZTEXT"]))
+                                        resolve_mentions(r["ZTEXT"], mention_names)))
                 items.extend(windows(self.name, chat, msgs))
         return Batch(items, dump_cursor(seen))

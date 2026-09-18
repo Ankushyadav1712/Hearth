@@ -184,3 +184,20 @@ def test_safetext_concatenation():
     assert joined.kinds == {"EMAIL", "PHONE"}
     with pytest.raises(TypeError):
         r.redact("x") + "raw"
+
+
+@pytest.mark.parametrize("text", [
+    "call 9876543210 tonight", "whatsapp 919876543210", "landline 09876543210",
+    "numbers: 7012345678, 8123456789",
+])
+def test_bare_indian_mobiles_are_phones(text):
+    assert "PHONE" in kinds(text)
+    assert not any(ch.isdigit() for ch in redact(text).replace("_1", "").replace("_2", ""))
+
+
+@pytest.mark.parametrize("text", [
+    "timestamp 1758100000", "order 5123456789", "id 98765432101234", "pin code 560001",
+    "@98765432101234 congrats",
+])
+def test_indian_mobile_rule_spares_lookalikes(text):
+    assert "PHONE" not in kinds(text)

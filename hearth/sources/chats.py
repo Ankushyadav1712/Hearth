@@ -10,6 +10,10 @@ from typing import Iterable
 from .base import Item
 
 GAP_SECONDS = 6 * 3600
+# A pause only starts a new window once the current one has some substance; otherwise a
+# chat of short check-ins becomes dozens of "ok"-sized items. Never merge across more than this.
+MIN_WINDOW_CHARS = 600
+MAX_WINDOW_SPAN = 3 * 86400
 MAX_MESSAGES = 80
 MAX_CHARS = 6000
 MAX_MESSAGE_CHARS = 1000
@@ -81,7 +85,8 @@ def windows(source: str, chat: Chat, messages: list[Message]) -> list[Item]:
         m = Message(m.rowid, m.ts, m.sender, text)
         line = len(m.sender) + len(text) + 4
         if current and (
-            m.ts - current[-1].ts > GAP_SECONDS
+            (m.ts - current[-1].ts > GAP_SECONDS and size >= MIN_WINDOW_CHARS)
+            or m.ts - current[0].ts > MAX_WINDOW_SPAN
             or len(current) >= MAX_MESSAGES
             or size + line > MAX_CHARS
         ):

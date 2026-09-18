@@ -135,8 +135,9 @@ def make_whatsapp(path: Path, sessions: list[dict], messages: list[dict],
         CREATE TABLE ZWAPROFILEPUSHNAME (Z_PK INTEGER PRIMARY KEY, ZJID TEXT, ZPUSHNAME TEXT);
     """)
     for s in sessions:
+        kind = s.get("type", 1 if s.get("group") else 0)
         conn.execute("INSERT INTO ZWACHATSESSION VALUES (?,?,?,?)",
-                     (s["id"], s["jid"], s.get("name"), 1 if s.get("group") else 0))
+                     (s["id"], s["jid"], s.get("name"), kind))
     for g in members:
         conn.execute("INSERT INTO ZWAGROUPMEMBER VALUES (?,?,?)",
                      (g["id"], g["jid"], g.get("name")))
