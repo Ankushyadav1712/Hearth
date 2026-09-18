@@ -250,6 +250,19 @@ and the link stays in your browser history. Long drafts (especially in Hindi, Ch
 emoji, which take far more space in a link) open without the body, which is put on your clipboard
 to paste.
 
+**Upgrading?** `hearth init` never overwrites your config, so settings added in newer versions
+won't appear in it by themselves. `hearth doctor` tells you when there are some, and
+
+```sh
+.venv/bin/hearth config update --dry-run   # see what would be added
+.venv/bin/hearth config update             # add them
+```
+
+adds each missing setting with its explanation and with the value Hearth was already using, so
+nothing about how Hearth behaves changes. Your values, comments and layout stay as they are, a
+timestamped backup is kept, the file is replaced atomically, and access rules for AI apps
+(`[mcp.clients.*]`) are never added.
+
 Cloud API keys come from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `HEARTH_CLOUD_API_KEY`.
 `HEARTH_HOME=/some/dir` relocates everything, which is handy for trying Hearth on throwaway data.
 
