@@ -170,7 +170,10 @@ class FilesSource(Source):
 
         items = []
         for path, changed in chosen:
-            text = _tidy(read_text(path))
+            try:
+                text = _tidy(read_text(path))
+            except OSError:
+                continue                 # unreadable (permissions, vanished): skip just this file
             if len(text) < MIN_CHARS:
                 continue
             items.append(Item(

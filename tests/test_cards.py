@@ -338,3 +338,45 @@ def test_dry_run_leaves_card_pending(store):
     # and it can still be fired for real afterwards
     cards.fire(store, card_id, FakeRunner())
     assert store.get_card(card_id)["status"] == "done"
+
+
+# --- upcoming events and reminders (integration review) ------------------------------------
+
+def _keep(store, source, key, ts, title="t"):
+    store.upsert_item(source=source, source_key=key, content_hash=key, verdict="keep",
+                      title=title, summary=f"{title} summary", topics=["Work"], ts=ts)
+
+
+def test_upcoming_events_do_not_crowd_out_recent_items(store):
+    """Review, high: future-dated events used to fill all 40 card entries."""
+    now = time.time()
+    for n in range(20):
+        _keep(store, "whatsapp", f"chat{n}", now - n * 3600, f"Chat {n}")
+    for d in range(1, 46):
+        _keep(store, "calendar", f"ev{d}", now + d * 86400, f"Event in {d} days")
+    _keep(store, "reminders", "far", now + 300 * 86400, "Renew passport")
+    picked = cards.entries(store)
+    by_source = {s: [i for i in picked if i["source"] == s] for s in ("whatsapp", "calendar")}
+    assert len(by_source["whatsapp"]) == 20                         # every recent chat
+    assert [i["title"] for i in by_source["calendar"]][:3] == [
+        "Event in 1 days", "Event in 2 days", "Event in 3 days"]    # nearest upcoming first
+    assert len(picked) <= cards.MAX_ENTRIES
+
+
+def test_recency_never_ranks_the_future_as_newest(store):
+    now = time.time()
+    _keep(store, "whatsapp", "chat", now - 60, "Chat")
+    _keep(store, "reminders", "far", now + 300 * 86400, "Renew passport")
+    newest = store.kept_items()[-1]
+    assert newest["title"] in ("Chat", "Renew passport")
+    assert all(i["recency"] <= time.time() + 1 for i in store.kept_items())
+
+
+def test_entries_say_where_they_came_from(store):
+    now = time.time()
+    _keep(store, "calendar", "ev", now + 86400, "Interview")
+    _keep(store, "whatsapp", "c", now - 60, "Chat")
+    text = cards.render_entries(cards.entries(store))
+    assert "upcoming" in text and "already in the calendar" in text and "WhatsApp" in text
+    prompt = cards.system_prompt("2026-09-19")
+    assert "never propose create_calendar_event or create_reminder" in prompt

@@ -119,7 +119,7 @@ FDA_PROBE = "Library/Application Support/com.apple.TCC"
 
 
 def check_full_disk_access(cfg: config.Config, home: Path | None = None) -> Check:
-    needs = [n for n in ("notes", "imessage", "whatsapp") if cfg.source(n).enabled]
+    needs = [n for n in config.PROTECTED_SOURCES if cfg.source(n).enabled]
     probe = (home or config.home_dir()) / FDA_PROBE
     try:
         os.listdir(probe)
@@ -133,7 +133,7 @@ def check_full_disk_access(cfg: config.Config, home: Path | None = None) -> Chec
         return Check("Full Disk Access", OK, "granted")
     if not needs:
         return Check("Full Disk Access", OK,
-                     "not granted (not needed: no Notes/iMessage/WhatsApp sources enabled)")
+                     "not granted (not needed: no source that needs it is enabled)")
     return Check(
         "Full Disk Access", FAIL,
         f"not granted, but needed for: {', '.join(needs)}",

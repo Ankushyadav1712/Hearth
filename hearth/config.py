@@ -79,6 +79,20 @@ enabled = false
 include_chats = []
 days = 90
 
+[sources.calendar]
+enabled = false
+days = 30                       # past days to read
+days_ahead = 60                 # upcoming days to read
+
+[sources.reminders]
+enabled = false
+days = 30                       # how far back completed reminders are read
+
+[sources.mail]
+enabled = false                 # the Mail app needs an account for this to find anything
+days = 30
+max_items = 300                 # newest messages per run
+
 [privacy]
 deny_terms = []                 # items mentioning any of these are treated as sensitive
 redact_names = false
@@ -125,6 +139,8 @@ class SourceConfig:
     include_chats: list[str] = field(default_factory=list)
     days: int = 90
     max_files_per_run: int = 500
+    days_ahead: int = 60
+    max_items: int = 300
 
 
 @dataclass
@@ -174,14 +190,22 @@ class Config:
         return expand(self.kb_path)
 
     def source(self, name: str) -> SourceConfig:
-        return self.sources.get(name, SourceConfig())
+        return self.sources.get(name) or SourceConfig(**SOURCE_DEFAULTS.get(name, {}))
 
 
 class ConfigError(ValueError):
     pass
 
 
-SOURCE_NAMES = ("files", "notes", "imessage", "whatsapp")
+SOURCE_NAMES = ("files", "notes", "imessage", "whatsapp", "calendar", "reminders", "mail")
+# Sources whose data sits in app databases that macOS protects with Full Disk Access.
+PROTECTED_SOURCES = ("notes", "imessage", "whatsapp", "calendar", "reminders", "mail")
+# Per-source values used when a setting is absent (on top of SourceConfig's own defaults).
+SOURCE_DEFAULTS: dict[str, dict] = {
+    "calendar": {"days": 30},
+    "reminders": {"days": 30},
+    "mail": {"days": 30},
+}
 CLOUD_PROVIDERS = ("anthropic", "openai", "openai_compatible")
 CLOUD_TASKS = ("kb", "cards")
 EMAIL_TARGETS = ("mail", "gmail")
@@ -242,7 +266,9 @@ def parse(raw: dict) -> Config:
     for name, section in _table(raw.get("sources", {}), "sources").items():
         if name not in SOURCE_NAMES:
             raise ConfigError(f"unknown source [sources.{name}]")
-        cfg.sources[name] = _pick(SourceConfig, section, f"sources.{name}")
+        section = _table(section, f"sources.{name}")
+        cfg.sources[name] = _pick(SourceConfig, {**SOURCE_DEFAULTS.get(name, {}), **section},
+                                  f"sources.{name}")
     clients = _table(_table(raw.get("mcp", {}), "mcp").get("clients", {}), "mcp.clients")
     for name, section in clients.items():
         cfg.mcp_clients[name] = _pick(McpClient, section, f"mcp.clients.{name}")

@@ -97,6 +97,9 @@ run them, read your notes, and see every log.
 | `notes` | Apple Notes (skips locked and deleted notes) | Full Disk Access |
 | `imessage` | Messages — **only the chats you list** | Full Disk Access |
 | `whatsapp` | WhatsApp desktop — **only the chats you list** | usually nothing |
+| `calendar` | Calendar events from the last 30 and next 60 days; a repeating event is one item | Full Disk Access |
+| `reminders` | open reminders, and ones completed in the last 30 days | Full Disk Access |
+| `mail` | Apple Mail from the last 30 days (skips Junk, Trash and Drafts) — needs an account in the Mail app | Full Disk Access |
 
 ```sh
 .venv/bin/hearth sources                    # what's enabled and readable
@@ -105,7 +108,10 @@ run them, read your notes, and see every log.
 ```
 
 Databases are copied to a private temp folder, read, and deleted; originals are never opened for
-writing. Chat sources are off until you list specific chats in `include_chats`.
+writing. Chat sources are off until you list specific chats in `include_chats`. Calendar,
+Reminders and Mail are off until you enable them (`hearth config update` adds their sections to
+an older config). Upcoming events and reminders are shown to cards as "upcoming" and "already in
+the calendar", so Hearth suggests preparing for them rather than creating duplicates.
 
 ### Knowledge base
 

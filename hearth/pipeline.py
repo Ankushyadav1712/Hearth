@@ -8,6 +8,7 @@ are skipped by content hash, so nothing is lost and nothing is judged twice.
 
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 from typing import Callable
@@ -67,10 +68,19 @@ def ingest(
                 continue
             if model_down or stopped:
                 break
+            cursor = store.get_pointer(name)        # Hearth's own database: errors surface
             try:
-                batch = src.read(store.get_pointer(name))
+                batch = src.read(cursor)
             except sources.SourceUnavailable as e:
                 errors[name] = sources.explain(e)
+                report(f"{name}: skipped — {errors[name]}", None, None)
+                continue
+            except (sqlite3.ProgrammingError, sqlite3.InterfaceError):
+                raise                                # a bug in Hearth, not a bad app database
+            except (sqlite3.DatabaseError, OSError, OverflowError, UnicodeError) as e:
+                # An app database we couldn't make sense of. Only the error type is kept:
+                # messages from sqlite and friends can quote the row's own text.
+                errors[name] = f"could not be read ({type(e).__name__})"
                 report(f"{name}: skipped — {errors[name]}", None, None)
                 continue
             sources_ok += 1
@@ -81,11 +91,15 @@ def ingest(
             for item in batch.items:
                 if store.seen_hash(item.source, item.key) == item.content_hash:
                     counters["unchanged"] += 1
+                    store.refresh_ts(item.source, item.key, item.ts)
                     continue
                 if limit is not None and counters["processed"] >= limit:
                     finished = False
                     stopped = True
                     break
+                if not sources.sane_ts(item.ts):
+                    counters["unusable"] += 1        # a corrupt date: skip just this item
+                    continue
                 try:
                     outcome = triage.triage(item, model, redactor, cfg.profile.names,
                                             known_topics)
@@ -126,7 +140,8 @@ def ingest(
 
 
 SOURCE_LABELS = {"files": "files", "notes": "Apple Notes", "imessage": "iMessage",
-                 "whatsapp": "WhatsApp"}
+                 "whatsapp": "WhatsApp", "calendar": "Calendar", "reminders": "Reminders",
+                 "mail": "Mail"}
 
 
 def summarize(result: IngestResult, cfg: config.Config) -> list[str]:

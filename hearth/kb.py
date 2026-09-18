@@ -353,7 +353,7 @@ class Builder:
 
     def _overview(self, topic: str, previous: str, items: list[dict]) -> str:
         lines, size = [], 0
-        for i in sorted(items, key=lambda i: i["ts"] or 0, reverse=True):
+        for i in sorted(items, key=lambda i: i["recency"] or 0, reverse=True):
             line = f"- {_date(i['ts'])}: {i['title']}. {i['summary']}"
             if size + len(line) > OVERVIEW_INPUT_CHARS:
                 break
@@ -426,7 +426,7 @@ class Builder:
         out += ["## Topics", ""]
         ranked_topics = sorted(topic_stem, key=lambda t: (-len(by_topic[t]), t.casefold()))
         for t in ranked_topics:
-            last = max((i["ts"] or 0) for i in by_topic[t])
+            last = max((i["recency"] or 0) for i in by_topic[t])
             out.append(f"- {_link(topic_stem[t], t)}: {len(by_topic[t])} item(s), "
                        f"latest {_date(last)}")
         if person_stem:

@@ -37,6 +37,9 @@ def open_copy(path: Path) -> Iterator[sqlite3.Connection]:
             raise SourceUnavailable(NOT_FOUND, str(path)) from e
         conn = sqlite3.connect(dst)
         conn.row_factory = sqlite3.Row
+        # One badly encoded row must not make a whole source unreadable (or put its text into
+        # an error message): undecodable bytes become U+FFFD.
+        conn.text_factory = lambda b: b.decode("utf-8", "replace")
         try:
             yield conn
         finally:
