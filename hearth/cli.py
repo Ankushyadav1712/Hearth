@@ -122,8 +122,8 @@ def cmd_sources(args: argparse.Namespace) -> int:
     except sources.SourceUnavailable as e:
         print(f"{name}: {e}", file=sys.stderr)
         if e.status == sources.NEEDS_FDA:
-            print("Grant Full Disk Access to the app running Hearth in System Settings → "
-                  "Privacy & Security.", file=sys.stderr)
+            print(f"Grant Full Disk Access to {sources.fda_app()} in System Settings → "
+                  "Privacy & Security → Full Disk Access, then restart it.", file=sys.stderr)
         return 1
 
 
@@ -467,6 +467,12 @@ def cmd_schedule(args: argparse.Namespace) -> int:
                   "([schedule] require_ac_power = false to change that).")
         print("  If the Mac is asleep then, macOS runs it at the next wake. "
               "Hearth never wakes your Mac.")
+        protected = [n for n in ("notes", "imessage", "whatsapp") if cfg.source(n).enabled]
+        if protected:
+            from pathlib import Path
+            print(f"\n  Important: the nightly job runs as the Python app, not your terminal. For "
+                  f"{', '.join(protected)} it needs Full Disk Access too: System Settings → "
+                  f"Privacy & Security → Full Disk Access → + → {Path(sys.executable).resolve()}")
         return 0
 
     if args.action == "uninstall":

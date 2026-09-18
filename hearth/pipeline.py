@@ -25,13 +25,16 @@ class IngestResult:
     errors: dict[str, str]
     stopped_early: bool
     model_down: bool = False      # the local model failed: later steps must not run
+    sources_ok: int = 0           # sources that were read successfully
 
     @property
     def status(self) -> str:
         if self.model_down:
             return "model-down"
         if self.errors:
-            return "partial" if self.counters["processed"] else "failed"
+            # "failed" only when nothing could be read at all; one blocked source among
+            # several working ones is a partial run, even if there was nothing new.
+            return "partial" if self.sources_ok else "failed"
         return "stopped" if self.stopped_early else "ok"
 
 
@@ -54,6 +57,7 @@ def ingest(
 
     enabled = source_map if source_map is not None else sources.build(cfg)
     model_down = False
+    sources_ok = 0
     try:
         for name, src in enabled.items():
             if only and name not in only:
@@ -63,9 +67,10 @@ def ingest(
             try:
                 batch = src.read(store.get_pointer(name))
             except sources.SourceUnavailable as e:
-                errors[name] = str(e)
-                report(f"{name}: skipped ({e.status})", None, None)
+                errors[name] = sources.explain(e)
+                report(f"{name}: skipped — {errors[name]}", None, None)
                 continue
+            sources_ok += 1
             counters[f"{name}.read"] += len(batch.items)
             report(f"{name}: {len(batch.items)} item(s) to check", None, None)
 
@@ -105,6 +110,8 @@ def ingest(
         stopped = True
         raise
     finally:
-        result = IngestResult(counters, errors, stopped, model_down)
-        store.finish_run(run_id, result.status, {**counters, "errors": len(errors)})
+        result = IngestResult(counters, errors, stopped, model_down, sources_ok)
+        # Keep the reasons with the run, so "errors: 1" is never a mystery afterwards.
+        store.finish_run(run_id, result.status,
+                         {**counters, "errors": len(errors), "problems": errors})
     return result

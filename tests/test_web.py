@@ -282,3 +282,12 @@ def test_static_files_have_no_external_dependencies(client):
         assert "http://" not in text.replace("http://127.0.0.1", "")
         assert "https://" not in text
     assert "x-hearth-token" in js
+
+
+def test_runs_log_shows_problems(client, store):
+    run_id = store.start_run()
+    store.finish_run(run_id, "partial", {"files.read": 0, "errors": 1,
+                                         "problems": {"notes": "needs Full Disk Access: iTerm"}})
+    [row] = auth(client).get("/api/logs/runs").json()
+    assert row["problems"] == "notes: needs Full Disk Access: iTerm"
+    assert "problems" not in row["counters"]

@@ -8,6 +8,7 @@ send it as a header, so a cross-site request cannot use the cookie on its own.
 
 from __future__ import annotations
 
+import json
 import secrets
 import threading
 import time
@@ -150,7 +151,17 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     def api_logs(kind: str, limit: int = 100, _=api, s: Store = Depends(store)):
         if kind not in ("audit", "egress", "mcp_access", "runs"):
             raise HTTPException(status_code=404, detail="unknown log")
-        return s.recent(kind, limit)
+        rows = s.recent(kind, limit)
+        if kind == "runs":
+            for row in rows:
+                try:
+                    counters = json.loads(row["counters"])
+                except ValueError:
+                    counters = {}
+                problems = counters.pop("problems", {}) if isinstance(counters, dict) else {}
+                row["problems"] = "; ".join(f"{k}: {v}" for k, v in problems.items())
+                row["counters"] = json.dumps(counters)
+        return rows
 
     @app.post("/api/run")
     def api_run(steps: str = "ingest,kb,cards", _=api):

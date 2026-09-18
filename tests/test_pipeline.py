@@ -177,3 +177,16 @@ def test_model_down_is_flagged(store):
     result = run(store, {"files": files}, FakeModel(LocalLLMError("Ollama unreachable")))
     assert result.model_down and result.status == "model-down"
     assert store.recent("runs")[0]["status"] == "model-down"
+
+
+def test_blocked_source_with_nothing_new_is_partial_and_explained(store, monkeypatch):
+    """The real-world case: files had nothing new, Notes lacked Full Disk Access."""
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    files = ListSource("files", [])
+    notes = ListSource("notes", [], error=sources.SourceUnavailable(sources.NEEDS_FDA, "/x.sqlite"))
+    result = run(store, {"files": files, "notes": notes}, FakeModel(keep()))
+    assert result.status == "partial"
+    assert "Full Disk Access" in result.errors["notes"] and "iTerm" in result.errors["notes"]
+    row = store.recent("runs")[0]
+    assert row["status"] == "partial"
+    assert "iTerm" in json.loads(row["counters"])["problems"]["notes"]

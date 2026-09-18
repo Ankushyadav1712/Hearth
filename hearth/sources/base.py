@@ -67,6 +67,39 @@ class SourceUnavailable(RuntimeError):
         self.status = status
 
 
+TERMINAL_APPS = {
+    "iTerm.app": "iTerm",
+    "Apple_Terminal": "Terminal",
+    "vscode": "Visual Studio Code (or the editor running this terminal)",
+    "WarpTerminal": "Warp",
+    "ghostty": "Ghostty",
+    "WezTerm": "WezTerm",
+}
+
+
+def fda_app() -> str:
+    """The app macOS checks for Full Disk Access when this process reads protected files.
+
+    Permission belongs to the app that started Hearth, not to Hearth: a terminal when run by
+    hand, or the Python executable itself when launchd runs the nightly job.
+    """
+    import os
+    import sys
+
+    term = os.environ.get("TERM_PROGRAM", "")
+    if term:
+        return TERMINAL_APPS.get(term, term)
+    return f"the Python app at {Path(sys.executable).resolve()}"
+
+
+def explain(error: "SourceUnavailable") -> str:
+    """A one-line reason a source could not be read, with the fix. No content, only paths."""
+    if error.status == NEEDS_FDA:
+        return (f"needs Full Disk Access: turn it on for {fda_app()} in System Settings → "
+                "Privacy & Security → Full Disk Access, then restart it")
+    return str(error)
+
+
 def probe(path: Path) -> str:
     """Can we read this file? Returns AVAILABLE, NOT_FOUND or NEEDS_FDA."""
     try:
