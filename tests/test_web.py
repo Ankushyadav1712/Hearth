@@ -291,3 +291,31 @@ def test_runs_log_shows_problems(client, store):
     [row] = auth(client).get("/api/logs/runs").json()
     assert row["problems"] == "notes: needs Full Disk Access: iTerm"
     assert "problems" not in row["counters"]
+
+
+def test_run_now_says_when_nothing_is_new(cfg, store):
+    """Pressing Run now twice: the second run must explain that nothing changed."""
+    docs = cfg.kb_dir.parent / "Documents"
+    docs.mkdir(exist_ok=True)
+    (docs / "note.md").write_text("A document with enough text to be worth keeping.")
+
+    class Model(FakeWriterModel):
+        def chat_json(self, system, user, schema, max_tokens=512):
+            if "cards" in schema.get("properties", {}):
+                return '{"cards": []}'
+            if "verdict" in schema.get("properties", {}):
+                return ('{"verdict": "keep", "title": "Doc", "summary": "The user wrote a doc.",'
+                        ' "topics": ["Work"], "people": []}')
+            return super().chat_json(system, user, schema, max_tokens)
+
+    client = TestClient(web.create_app(cfg, TOKEN, model_factory=Model))
+    auth(client)
+    client.post("/api/run")
+    first = wait_for_idle(client)["run"]
+    assert first["summary"].startswith("Read 1 new item(s): kept 1")
+    assert "No new cards this time." in first["summary"]
+
+    client.post("/api/run")
+    second = wait_for_idle(client)["run"]
+    assert second["summary"].startswith("Nothing new since the last run.")
+    assert "No new cards (nothing new to look at)." in second["summary"]

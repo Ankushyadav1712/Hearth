@@ -190,3 +190,48 @@ def test_blocked_source_with_nothing_new_is_partial_and_explained(store, monkeyp
     row = store.recent("runs")[0]
     assert row["status"] == "partial"
     assert "iTerm" in json.loads(row["counters"])["problems"]["notes"]
+
+
+# --- summaries ------------------------------------------------------------------------------
+
+def summary_cfg(**chats):
+    cfg = config.load()
+    for name, include in chats.items():
+        cfg.sources[name] = config.SourceConfig(enabled=True, include_chats=include)
+    return cfg
+
+
+def test_summary_nothing_new_with_no_chats_selected(store):
+    """The real case: everything already processed and WhatsApp on with no chats picked."""
+    cfg = summary_cfg(whatsapp=[])
+    srcs = {"files": ListSource("files", [mk("a")]), "notes": ListSource("notes", [])}
+    run(store, srcs, FakeModel(keep()))
+    result = run(store, srcs, FakeModel(keep()))
+    lines = pipeline.summarize(result, cfg)
+    assert lines[0] == "Nothing new since the last run."
+    assert lines[1] == "Up to date: files, Apple Notes."
+    assert lines[2].startswith("WhatsApp: no chats selected yet")
+    assert "hearth sources chats whatsapp" in lines[2]
+
+
+def test_summary_with_new_items(store):
+    cfg = summary_cfg(whatsapp=["Mom"])
+    result = run(store, {"files": ListSource("files", [mk("a"), mk("b")])},
+                 FakeModel(keep(), {"verdict": "junk"}))
+    lines = pipeline.summarize(result, cfg)
+    assert lines == ["Read 2 new item(s): kept 1, junk 1, sensitive 0."]
+
+
+def test_summary_reports_problems(store, monkeypatch):
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    broken = ListSource("notes", [], error=sources.SourceUnavailable(sources.NEEDS_FDA))
+    result = run(store, {"notes": broken}, FakeModel(keep()))
+    lines = pipeline.summarize(result, config.load())
+    assert "Nothing new" not in " ".join(lines)
+    assert lines[-1].startswith("Apple Notes: needs Full Disk Access") and "iTerm" in lines[-1]
+
+
+def test_summary_mentions_limit(store):
+    result = run(store, {"files": ListSource("files", [mk("a"), mk("b")])}, FakeModel(keep()),
+                 limit=1)
+    assert pipeline.summarize(result, config.load())[-1].startswith("Stopped at the item limit")

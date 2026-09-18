@@ -102,6 +102,7 @@ def ingest(
                     ts=item.ts,
                 )
                 counters["processed"] += 1
+                counters[f"{name}.new"] += 1
                 counters[outcome.verdict] += 1
                 report(name, item, outcome)
             if finished and batch.cursor is not None:
@@ -115,3 +116,40 @@ def ingest(
         store.finish_run(run_id, result.status,
                          {**counters, "errors": len(errors), "problems": errors})
     return result
+
+
+SOURCE_LABELS = {"files": "files", "notes": "Apple Notes", "imessage": "iMessage",
+                 "whatsapp": "WhatsApp"}
+
+
+def summarize(result: IngestResult, cfg: config.Config) -> list[str]:
+    """Plain-language lines about a run: what was new, what's up to date, what isn't set up.
+
+    Counts and source names only; never content.
+    """
+    c = result.counters
+    lines: list[str] = []
+    if c["processed"]:
+        lines.append(f"Read {c['processed']} new item(s): kept {c['keep']}, junk {c['junk']}, "
+                     f"sensitive {c['sensitive']}.")
+    elif not result.errors:
+        lines.append("Nothing new since the last run.")
+
+    # A source is up to date when it was read successfully and had nothing new in it.
+    up_to_date = [SOURCE_LABELS.get(name, name) for name in
+                  sorted(k.removesuffix(".read") for k in c if k.endswith(".read"))
+                  if not c[f"{name}.new"]]
+    if up_to_date and not c["processed"]:
+        lines.append("Up to date: " + ", ".join(up_to_date) + ".")
+
+    for name in ("imessage", "whatsapp"):
+        source = cfg.source(name)
+        if source.enabled and not source.include_chats:
+            lines.append(f"{SOURCE_LABELS[name]}: no chats selected yet. Pick them with "
+                         f"`hearth sources chats {name}` and add them to include_chats.")
+    for name, reason in result.errors.items():
+        lines.append(f"{SOURCE_LABELS.get(name, name)}: {reason}")
+    if result.stopped_early:
+        lines.append("Stopped at the item limit; run again to continue.")
+    return lines
+

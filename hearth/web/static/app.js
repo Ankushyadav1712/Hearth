@@ -252,7 +252,7 @@ async function refreshState() {
     el("span", {}, el("b", { textContent: String(state.notes) }), " notes"),
     el("span", { textContent: state.cloud.enabled ? "cloud on" : "cloud off" }));
   $("#run").disabled = state.run.running;
-  $("#run-step").textContent = state.run.error || state.run.step || "";
+  $("#run-step").textContent = state.run.error || state.run.step || state.run.summary || "";
   $("#run-log").textContent = state.run.lines.join("\n");
   if (activeTab === "status") $("#status").replaceChildren(statusView(state));
   return state;

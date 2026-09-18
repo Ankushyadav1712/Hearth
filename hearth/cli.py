@@ -424,8 +424,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not args.skip_ingest:
                 result = pipeline.ingest(cfg, store, model,
                                          progress=lambda msg, item, out: None)
-                c = result.counters
-                say(f"  read: kept {c['keep']}, junk {c['junk']}, sensitive {c['sensitive']}")
+                for line in pipeline.summarize(result, cfg):
+                    say(f"  {line}")
                 for name, err in result.errors.items():
                     print(f"  {name}: {err}", file=sys.stderr)
                 if result.model_down:
@@ -435,7 +435,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             if not args.skip_kb:
                 built = kb.build(cfg, store, model)
                 say(f"  knowledge base: {len(built.written)} note(s) written")
-            if not args.skip_cards:
+            nothing_new = not args.skip_ingest and not result.counters["processed"]
+            if not args.skip_cards and nothing_new:
+                say("  cards: skipped (nothing new to look at)")
+            elif not args.skip_cards:
                 made = cards.make(cfg, store, model)
                 say(f"  cards: {len(made.created)} new, {made.duplicates} already suggested")
                 for reason in made.dropped:
