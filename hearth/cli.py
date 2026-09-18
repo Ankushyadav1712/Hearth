@@ -339,7 +339,7 @@ def cmd_cards(args: argparse.Namespace) -> int:
             if answer not in ("y", "yes"):
                 print("Left it alone.")
                 return 0
-        runner = actions.Runner(kb_dir=cfg.kb_dir, dry_run=args.dry_run)
+        runner = actions.Runner.from_config(cfg, dry_run=args.dry_run)
         try:
             result = cards.fire(store, args.id, runner)
         except (actions.ActionError, cards.NotFireable) as e:

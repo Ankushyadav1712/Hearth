@@ -108,7 +108,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
 
     @app.post("/api/cards/{card_id}/fire")
     def api_fire(card_id: int, dry_run: bool = False, _=api, s: Store = Depends(store)):
-        runner = actions.Runner(kb_dir=cfg.kb_dir, dry_run=dry_run)
+        runner = actions.Runner.from_config(cfg, dry_run=dry_run)
         try:
             return {"ok": True, "result": cards.fire(s, card_id, runner)}
         except (actions.ActionError, cards.NotFireable) as e:

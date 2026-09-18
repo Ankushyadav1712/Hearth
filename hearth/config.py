@@ -78,6 +78,14 @@ days = 90
 deny_terms = []                 # items mentioning any of these are treated as sensitive
 redact_names = false
 
+[actions]
+# Where email-draft cards open. "mail": a draft in the Mail app. "gmail": a Gmail compose window
+# in your browser, using the Gmail session you're already signed into. Either way nothing is
+# sent until you press Send. With "gmail", the draft (recipients, subject, body) reaches Google
+# when the window opens, and the link stays in your browser history like any page you visit.
+email = "mail"
+gmail_account = ""              # optional: which signed-in Google account, e.g. "you@gmail.com"
+
 [schedule]
 hour = 3
 minute = 0
@@ -134,6 +142,12 @@ class McpClient:
 
 
 @dataclass
+class Actions:
+    email: str = "mail"
+    gmail_account: str = ""
+
+
+@dataclass
 class Profile:
     names: list[str] = field(default_factory=list)
 
@@ -141,6 +155,7 @@ class Profile:
 @dataclass
 class Config:
     profile: Profile = field(default_factory=Profile)
+    actions: Actions = field(default_factory=Actions)
     local: LocalLLM = field(default_factory=LocalLLM)
     cloud: CloudLLM = field(default_factory=CloudLLM)
     kb_path: str = "~/Hearth Knowledge"
@@ -164,6 +179,7 @@ class ConfigError(ValueError):
 SOURCE_NAMES = ("files", "notes", "imessage", "whatsapp")
 CLOUD_PROVIDERS = ("anthropic", "openai", "openai_compatible")
 CLOUD_TASKS = ("kb", "cards")
+EMAIL_TARGETS = ("mail", "gmail")
 
 
 def expand(path: str) -> Path:
@@ -186,6 +202,7 @@ def parse(raw: dict) -> Config:
     llm = raw.get("llm", {})
     cfg = Config(
         profile=_pick(Profile, raw.get("profile", {}), "profile"),
+        actions=_pick(Actions, raw.get("actions", {}), "actions"),
         local=_pick(LocalLLM, llm.get("local", {}), "llm.local"),
         cloud=_pick(CloudLLM, llm.get("cloud", {}), "llm.cloud"),
         kb_path=raw.get("kb", {}).get("path", "~/Hearth Knowledge"),
@@ -208,6 +225,12 @@ def parse(raw: dict) -> Config:
     bad_tasks = set(cfg.cloud.tasks) - set(CLOUD_TASKS)
     if bad_tasks:
         raise ConfigError(f"[llm.cloud] tasks may only include {', '.join(CLOUD_TASKS)}")
+    if not isinstance(cfg.actions.email, str) or cfg.actions.email not in EMAIL_TARGETS:
+        raise ConfigError(f"[actions] email must be one of {', '.join(EMAIL_TARGETS)} (in quotes)")
+    account = cfg.actions.gmail_account
+    if not isinstance(account, str) or (account and "@" not in account):
+        raise ConfigError('[actions] gmail_account must be an email address in quotes, '
+                          'e.g. "you@gmail.com"')
     if not (0 <= cfg.schedule.hour <= 23 and 0 <= cfg.schedule.minute <= 59):
         raise ConfigError("[schedule] hour must be 0-23 and minute 0-59")
     return cfg

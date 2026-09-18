@@ -8,6 +8,7 @@ from hearth import config
 
 def test_default_config_parses_with_safe_defaults():
     cfg = config.parse(tomllib.loads(config.DEFAULT_CONFIG))
+    assert cfg.actions.email == "mail" and cfg.actions.gmail_account == ""
     assert cfg.cloud.enabled is False
     assert cfg.local.model == "qwen3:4b"
     assert cfg.source("files").enabled
@@ -46,6 +47,11 @@ def test_kb_path_expands_against_hearth_home(hearth_home):
         ('[sources.email]\nenabled = true', "unknown source"),
         ('[sources.files]\nenabeld = true', "unknown keys: enabeld"),
         ('[schedule]\nhour = 24', "hour must be"),
+        ('[actions]\nemail = "outlook"', "email must be one of"),
+        ('[actions]\ngmail_account = "me"', "gmail_account must be an email"),
+        ('[actions]\ngmail_account = 1', "gmail_account must be an email"),
+        ('[actions]\ngmail_account = true', "gmail_account must be an email"),
+        ('[actions]\nemail = ["gmail"]', "email must be one of"),
     ],
 )
 def test_invalid_configs_are_rejected(toml, message):
