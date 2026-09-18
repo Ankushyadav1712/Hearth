@@ -284,12 +284,17 @@ class Builder:
         known_topics = [n["name"] for n in self.store.kb_notes("topic", include_deleted=True)]
         known_people = [n["name"] for n in self.store.kb_notes("person", include_deleted=True)]
         topic_index, people_index = NameIndex(known_topics), NameIndex(known_people)
+        # Merges approved with `hearth kb regroup` apply first (see topics.py).
+        aliases = self.store.topic_aliases()
+
+        def topic_of(name: str) -> str:
+            return topic_index.resolve(aliases.get(canonical(name)) or name)
 
         by_topic: dict[str, list[dict]] = defaultdict(list)
         by_person: dict[str, list[dict]] = defaultdict(list)
         dirty_topics: set[str] = set()
         for item in items:
-            names = [topic_index.resolve(t) for t in item["topics"]]
+            names = [topic_of(t) for t in item["topics"]]
             names = sorted({n for n in names if n}) or [INBOX]
             item["_topics"] = names
             people = [people_index.resolve(p) for p in item["people"]]
@@ -326,8 +331,13 @@ class Builder:
         for note in self.store.kb_notes("topic") + self.store.kb_notes("person"):
             names = live_topics if note["kind"] == "topic" else live_people
             if note["name"] not in names and (self.root / note["path"]).exists():
-                self._write(note["path"], note["name"], note["kind"], note["name"],
-                            "_No current items. Hearth will fill this in if new ones appear._")
+                merged_into = topic_of(note["name"]) if note["kind"] == "topic" else ""
+                if merged_into and merged_into != note["name"] and merged_into in topic_stem:
+                    text = (f"_Merged into {_link(topic_stem[merged_into], merged_into)}. "
+                            "Your own notes below are kept._")
+                else:
+                    text = "_No current items. Hearth will fill this in if new ones appear._"
+                self._write(note["path"], note["name"], note["kind"], note["name"], text)
 
         for person, rel in live_people.items():
             self._write(rel, person, "person", person,

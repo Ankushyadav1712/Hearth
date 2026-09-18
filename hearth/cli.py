@@ -202,6 +202,21 @@ def cmd_kb(args: argparse.Namespace) -> int:
             print(f"Writer:   {writer}")
             return 0
 
+        if args.action == "topics":
+            from . import topics
+            counts = topics.counts(store)
+            singles = sum(1 for n in counts.values() if n == 1)
+            print(f"{len(counts)} topic(s) for {len(store.kept_items())} kept item(s); "
+                  f"{singles} have only one item.\n")
+            for name, n in counts.most_common(args.limit):
+                print(f"  {n:>4}  {name}")
+            if singles > len(counts) / 3:
+                print("\nMany one-item topics: `hearth kb regroup` proposes broader themes.")
+            return 0
+
+        if args.action == "regroup":
+            return _regroup(args, cfg, store)
+
         if args.action == "open":
             if not cfg.kb_dir.exists():
                 print("No knowledge base yet. Run `hearth kb build` first.", file=sys.stderr)
@@ -531,6 +546,64 @@ def cmd_wipe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _regroup(args: argparse.Namespace, cfg, store) -> int:
+    from . import regroup
+    from .llm import LocalLLMError, OllamaClient
+
+    model = OllamaClient(cfg.local)
+    say = lambda m: print(f"  {m}", flush=True)  # noqa: E731
+    try:
+        if args.reset:
+            done = regroup.reset(cfg, store, model, progress=say)
+            print(f"Undone: {done['aliases_removed']} merge(s) removed, "
+                  f"{len(done['restored'])} archived note(s) restored.")
+            return 0
+
+        if args.show:
+            proposal = regroup.load()
+            if proposal is None:
+                print("No proposal yet. Run `hearth kb regroup` first.", file=sys.stderr)
+                return 1
+            print(f"Saved proposal: {proposal.before} topics → {proposal.after}\n")
+            for line in regroup.describe(proposal, limit=50):
+                print(line)
+            print("\nApply with `hearth kb regroup --apply`.")
+            return 0
+
+        if args.apply:
+            proposal = regroup.load()
+            if proposal is None:
+                print("No proposal yet. Run `hearth kb regroup` first.", file=sys.stderr)
+                return 1
+            done = regroup.apply(cfg, store, proposal, model, progress=say)
+            print(f"Applied: {done['merged']} topic(s) merged into {proposal.after} "
+                  f"({proposal.before} before).")
+            print(f"  {len(done['archived'])} untouched old note(s) moved to "
+                  f"{cfg.kb_dir / regroup.ARCHIVE} (restorable)")
+            if done["kept_with_link"]:
+                print(f"  {len(done['kept_with_link'])} note(s) you had edited were kept, with a "
+                      "'merged into' link")
+            print("Undo any time with `hearth kb regroup --reset`.")
+            return 0
+
+        print("Asking the local model for broader themes (nothing changes yet)...", flush=True)
+        proposal = regroup.propose(store, model, progress=say)
+    except regroup.RegroupError as e:
+        print(f"Could not regroup: {e}", file=sys.stderr)
+        return 1
+    except LocalLLMError as e:
+        print(f"Could not regroup: {e}", file=sys.stderr)
+        return 1
+
+    path = regroup.save(proposal)
+    print(f"\nProposal: {proposal.before} topics → {proposal.after}. Saved to {path}\n")
+    for line in regroup.describe(proposal):
+        print(line)
+    print("\nNothing has changed yet. Apply with `hearth kb regroup --apply`, "
+          "or run `hearth kb regroup` again for a different proposal.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -569,11 +642,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_items)
 
     s = sub.add_parser("kb", help="build or inspect the Markdown knowledge base")
-    s.add_argument("action", nargs="?", default="build", choices=["build", "status", "open"])
+    s.add_argument("action", nargs="?", default="build",
+                   choices=["build", "status", "open", "topics", "regroup"])
     s.add_argument("--rebuild", action="store_true",
                    help="re-render every note and refresh every overview")
     s.add_argument("--restore", action="store_true",
                    help="recreate notes you previously deleted")
+    s.add_argument("--apply", action="store_true", help="regroup: apply the saved proposal")
+    s.add_argument("--reset", action="store_true", help="regroup: undo all merges")
+    s.add_argument("--show", action="store_true", help="regroup: show the saved proposal")
+    s.add_argument("-n", "--limit", type=int, default=40, help="topics: how many to list")
     s.set_defaults(func=cmd_kb)
 
     s = sub.add_parser("cards", help="proactive suggestions you approve one by one")

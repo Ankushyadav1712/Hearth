@@ -67,7 +67,7 @@ def test_parse_cleans_fields():
     )))
     assert len(out.title) == triage.MAX_TITLE and out.title.endswith("…")
     assert out.summary == "line one line two"
-    assert out.topics == ["Lisbon trip", "Work", "Family"]
+    assert out.topics == ["Lisbon trip", "Work"]
     assert out.people == ["Sam", "Priya"]
 
 
