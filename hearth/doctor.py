@@ -66,7 +66,18 @@ def check_config() -> tuple[Check, config.Config | None]:
         return Check("Config", FAIL, str(e), f"Edit {path}."), None
     enabled = [n for n in config.SOURCE_NAMES if cfg.source(n).enabled]
     cloud = "cloud ON for " + ", ".join(cfg.cloud.tasks) if cfg.cloud.enabled else "cloud off"
-    return Check("Config", OK, f"sources: {', '.join(enabled) or 'none'}; {cloud}"), cfg
+    detail = f"sources: {', '.join(enabled) or 'none'}; {cloud}"
+    try:
+        text = config.read_config_text(path, newline="")      # same reading as the update
+        _, missing, _ = config.update_text(text)                 # only what update can add
+    except config.ConfigError:
+        missing = []
+    if missing:
+        names = ", ".join(m.describe() for m in missing[:4]) + (" …" if len(missing) > 4 else "")
+        return Check("Config", WARN, f"{detail}; {len(missing)} newer setting(s) not in your "
+                     f"file: {names}",
+                     "Run `hearth config update` to add them (your values stay as they are)."), cfg
+    return Check("Config", OK, detail), cfg
 
 
 def check_ollama(cfg: config.Config, client: httpx.Client | None = None) -> list[Check]:

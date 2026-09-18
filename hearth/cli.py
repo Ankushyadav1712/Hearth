@@ -604,6 +604,37 @@ def _regroup(args: argparse.Namespace, cfg, store) -> int:
     return 0
 
 
+def cmd_config(args: argparse.Namespace) -> int:
+    path = config.config_path()
+    if args.action == "path":
+        print(path)
+        return 0
+    if not path.exists():
+        print("No config file yet. Run `hearth init` first.", file=sys.stderr)
+        return 1
+    added, skipped, backup = config.update_file(path, dry_run=args.dry_run)
+    if not added and not skipped:
+        print("Your config already has every setting. Nothing to add.")
+        return 0
+    if added:
+        verb = "Would add" if args.dry_run else "Added"
+        print(f"{verb} {len(added)} setting(s) to {path}:")
+        for item in added:
+            print(f"  + {item.describe()}")
+        if args.dry_run:
+            print("\nNothing was changed. Run `hearth config update` to add them.")
+        else:
+            print("\nHearth behaves exactly as before: each new setting has the value it was "
+                  f"already using. Your values and comments were not touched. Backup: {backup}")
+    if skipped:
+        print(f"\n{len(skipped)} setting(s) could not be placed safely in your file (for example "
+              "because that part is written as an inline or dotted table), so they were left out. "
+              "Hearth uses their usual values anyway; add them by hand if you want to change them:")
+        for item in skipped:
+            print(f"  · {item.describe()}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hearth", description="Local-first personal AI.")
     p.add_argument("--version", action="version", version=f"hearth {__version__}")
@@ -694,6 +725,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", nargs="?", default="status",
                    choices=["status", "install", "uninstall"])
     s.set_defaults(func=cmd_schedule)
+
+    s = sub.add_parser("config", help="bring your config file up to date with new settings")
+    s.add_argument("action", nargs="?", default="update", choices=["update", "path"])
+    s.add_argument("--dry-run", action="store_true", help="show what would be added")
+    s.set_defaults(func=cmd_config)
 
     s = sub.add_parser("wipe", help="delete everything Hearth stores")
     s.add_argument("--notes", action="store_true", help="delete the knowledge base too")
