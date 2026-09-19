@@ -41,7 +41,9 @@ struct Clock {
         case 0: return "Today \(time)"
         case -1: return "Yesterday \(time)"
         case 1: return "Tomorrow \(time)"
-        case -6...6: return "\(format("EEE", ts)) \(time)"
+        case -6...6:
+            let day = format("EEE", ts)
+            return "\(day) \(time)"
         default:
             let sameYear = format("yyyy", ts) == format("yyyy", now)
             return format(sameYear ? "d MMM HH:mm" : "d MMM yyyy", ts)
@@ -57,13 +59,34 @@ struct Clock {
     /// "03:00", for a start time.
     func time(_ ts: Double) -> String { format("HH:mm", ts) }
 
-    /// The next time the clock reads hour:minute after `now`.
+    /// When a job set for hour:minute next runs after `now`: today's or a following day's
+    /// hour:minute. A time that a clock change skips moves forward past the gap, as launchd
+    /// does, rather than to another day.
     func next(hour: Int, minute: Int, after now: Double) -> Double? {
         guard (0...23).contains(hour), (0...59).contains(minute) else { return nil }
-        let date = Date(timeIntervalSince1970: now)
-        let match = DateComponents(hour: hour, minute: minute, second: 0)
-        return calendar.nextDate(after: date, matching: match, matchingPolicy: .nextTime)?
-            .timeIntervalSince1970
+        let calendar = self.calendar
+        let today = calendar.dateComponents([.year, .month, .day],
+                                            from: Date(timeIntervalSince1970: now))
+        for offset in 0...2 {
+            var when = today
+            when.day = (today.day ?? 1) + offset
+            when.hour = hour
+            when.minute = minute
+            when.second = 0
+            if let date = calendar.date(from: when), date.timeIntervalSince1970 > now {
+                return date.timeIntervalSince1970
+            }
+        }
+        return nil
+    }
+
+    /// "today", "tomorrow", or the weekday, for a time in the coming week.
+    func day(_ ts: Double, now: Double) -> String {
+        switch dayOffset(ts, now: now) {
+        case 0: return "today"
+        case 1: return "tomorrow"
+        default: return format("EEE", ts)
+        }
     }
 }
 

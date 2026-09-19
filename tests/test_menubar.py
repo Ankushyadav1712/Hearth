@@ -475,27 +475,65 @@ def test_the_same_source_builds_the_same_app_anywhere(real_builds):
 # --- what the source may do (the app's whole reach, checked statically) ----------------------
 
 def code(text: str) -> str:
-    """Swift source without its comments (which may name what the code avoids). String
-    literals are kept whole, so a "//" inside one can't hide the rest of its line."""
+    """Swift source without its comments (which may name what the code avoids). Strings are
+    kept whole and read the way Swift reads them: raw strings (#"..."#), multi-line strings,
+    and the code inside interpolations with any strings nested in it. So a "//" inside a
+    string can't hide the rest of its line. Fails on anything it can't follow."""
     out, i, n = [], 0, len(text)
+
+    def raw_start(j):
+        m = re.match(r'#*"', text[j:])
+        return m is not None
+
+    def string_end(j):
+        """text[j] starts a string (#s, then " or \"\"\"); where it ends."""
+        hashes = len(re.match(r"#*", text[j:]).group())
+        j += hashes
+        multi = text.startswith('"""', j)
+        j += 3 if multi else 1
+        close = ('"""' if multi else '"') + "#" * hashes
+        escape = "\\" + "#" * hashes
+        while True:
+            assert j < n, "a string that never ends"
+            if text.startswith(escape + "(", j):          # interpolation: code until its )
+                j += len(escape) + 1
+                depth = 1
+                while depth:
+                    assert j < n, "an interpolation that never ends"
+                    c = text[j]
+                    if c == '"' or (c == "#" and raw_start(j)):
+                        j = string_end(j)
+                        continue
+                    assert not text.startswith(("//", "/*"), j), "a comment in an interpolation"
+                    depth += {"(": 1, ")": -1}.get(c, 0)
+                    j += 1
+                continue
+            if text.startswith(escape, j):
+                j += len(escape) + 1                        # an escaped character
+                continue
+            if text.startswith(close, j):
+                return j + len(close)
+            assert multi or text[j] != "\n", "a line break in a one-line string"
+            j += 1
+
     while i < n:
-        if text.startswith('"""', i):
-            end = text.find('"""', i + 3)
-            end = n if end < 0 else end + 3
-            out.append(text[i:end])
-            i = end
-        elif text[i] == '"':
-            j = i + 1
-            while j < n and text[j] != '"' and text[j] != "\n":
-                j += 2 if text[j] == "\\" else 1
-            out.append(text[i:j + 1])
-            i = j + 1
-        elif text.startswith("//", i):
+        if text.startswith("//", i):
             end = text.find("\n", i)
             i = n if end < 0 else end
         elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = n if end < 0 else end + 2
+            depth, i = 1, i + 2                          # Swift block comments nest
+            while depth:
+                assert i < n, "a comment that never ends"
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        elif text[i] == '"' or (text[i] == "#" and raw_start(i)):
+            end = string_end(i)
+            out.append(text[i:end])
+            i = end
         else:
             out.append(text[i])
             i += 1
@@ -507,26 +545,39 @@ def sources():
             for p in SOURCE.glob("*/*.swift")}
 
 
-def test_the_comment_stripper_keeps_strings_whole():
-    assert code('let u = "https://x" ; Process() // Process\n/* NSWorkspace */ a') == \
+def test_the_comment_stripper_reads_strings_the_way_swift_does():
+    assert code('let u = "https://x" ; Process() // Process\n/* NSWorkspace /* x */ */ a') == \
         'let u = "https://x" ; Process() \n a'
+    assert code('let s = #"x"//"#; Process()') == 'let s = #"x"//"#; Process()'
+    assert code('let s = "\\(";//")"; Process()') == 'let s = "\\(";//")"; Process()'
+    assert code('let s = """\n// a\n"""; Process()') == 'let s = """\n// a\n"""; Process()'
+    assert code('let s = ##"a"# "##; b') == 'let s = ##"a"# "##; b'
+    for broken in ('let s = "abc', 'let s = "\\(a"', "/* open"):
+        with pytest.raises(AssertionError):
+            code(broken)
 
 
 # Anything that can start a program, open a file, a URL or an app, reach the network or the
-# pasteboard, or look up code by name at run time. None of it anywhere, except below.
-FORBIDDEN = ("URLSession", "NWConnection", "import Network", "import WebKit",
-             "import CoreServices", "NSTask", "launchPath", "launchedProcess", "Process.run",
-             "posix_spawn", "execv", "execl", "fork(", "popen(", "system(", "dlopen", "dlsym",
-             "NSClassFromString", "NSSelectorFromString", "NSAppleScript", "NSUserUnixTask",
-             "NSUserScriptTask", "NSUserAppleScriptTask", "AESend", "LSOpen", "osascript",
-             "/bin/sh", "/bin/zsh", "/bin/bash", "curl", "NSPasteboard", "CFSocket", "socket(",
-             "openURL", "onOpenURL")
+# pasteboard, or find code by name at run time. None of it anywhere, except below.
+FORBIDDEN = [re.escape(word) for word in (
+    "URLSession", "NWConnection", "import Network", "import WebKit", "import CoreServices",
+    "import ObjectiveC", "NSTask", "launchPath", "launchedProcess", "Process.run",
+    "posix_spawn", "execv", "execl", "dlopen", "dlsym", "NSClassFromString",
+    "NSSelectorFromString", "NSAppleScript", "NSUserUnixTask", "NSUserScriptTask",
+    "NSUserAppleScriptTask", "AESend", "LSOpen", "osascript", "/bin/sh", "/bin/zsh", "/bin/bash",
+    "curl", "NSPasteboard", "CFSocket", "openURL", "onOpenURL", "URL(string", "URLRequest",
+    "AsyncImage", "objc_", "perform(", "Selector(", "#selector", "value(forKey", "setValue(",
+    "classNamed", "Bundle(path", "Bundle(url", "NSURLConnection")] + [
+    r"(?<![.\w])(fork|vfork|popen|system|socket|connect)\s*\(",   # C calls, not .system(...)
+    r"contentsOf:\s*URL", r"\b(Data|String|NSData|NSString|NSDictionary|NSArray|NSImage)"
+    r"\(contentsOf",
+]
 
 
 def test_only_system_code_reaches_outside_the_app():
     for name, text in sources().items():
-        for word in FORBIDDEN:
-            assert word not in text, f"{word} in {name}"
+        for pattern in FORBIDDEN:
+            assert not re.search(pattern, text), f"{pattern} in {name}"
         if not name.startswith("System/"):
             for word in ("Process", "NSWorkspace", "Opener", "Launchctl", "kickstart"):
                 assert not re.search(rf"\b{word}\b", text), f"{word} in {name}"
@@ -594,6 +645,15 @@ def test_card_text_is_never_markdown_or_a_link():
     ("System/HearthApp.swift", 'func f() { Opener.openLog(URL(fileURLWithPath: "/tmp/x.app")) }'),
     ("Core/Menu.swift", 'func g() { _ = dlsym(nil, "system") }'),
     ("UI/MenuView.swift", 'func h(_ t: String) -> some View { Text(LocalizedStringKey(t)) }'),
+    ("System/HearthApp.swift", 'func i() { let s = #"x"//"#; _ = s; '
+                               'NSWorkspace.shared.open(URL(fileURLWithPath: "/tmp/b")) }'),
+    ("System/Watcher.swift", 'func j() { let s = "\\(";//")"; _ = s; let p = Process(); '
+                             'p.executableURL = URL(fileURLWithPath: "/usr/bin/open") }'),
+    ("Core/Paths.swift", 'func k() -> Data? { try? Data(contentsOf: URL(fileURLWithPath: "/x")) }'),
+    ("Core/Menu.swift", 'func l() { let c: AnyClass? = objc_getClass("NSWork" + "space") as? AnyClass; '
+                        '_ = c }'),
+    ("UI/MenuView.swift", 'struct M: View { var body: some View { '
+                          'AsyncImage(url: URL(fileURLWithPath: "/x")) } }'),
 ])
 def test_the_scan_catches_known_tricks(tmp_path, monkeypatch, file, trick):
     root = tmp_path / "src"
@@ -613,10 +673,29 @@ def test_the_scan_catches_known_tricks(tmp_path, monkeypatch, file, trick):
     assert caught, trick
 
 
+@pytest.mark.parametrize("change", [
+    'struct Small: View { var body: some View { Text(verbatim: "x").font(.system(size: 11)) } }',
+    'let monoFont = Font.system(.caption, design: .monospaced)',
+    'func add(_ d: inout Data, _ b: [UInt8]) { d.append(contentsOf: b) }',
+])
+def test_the_scan_leaves_harmless_code_alone(tmp_path, monkeypatch, change):
+    root = tmp_path / "src"
+    shutil.copytree(SOURCE, root)
+    with open(root / "UI" / "MenuView.swift", "a") as f:
+        f.write("\n" + change + "\n")
+    monkeypatch.setattr(sys.modules[__name__], "SOURCE", root)
+    test_only_system_code_reaches_outside_the_app()
+    test_the_only_program_is_launchctl_print_for_the_nightly_job()
+    test_nothing_is_opened_but_the_notes_folder_and_the_log()
+    test_card_text_is_never_markdown_or_a_link()
+
+
 # What the compiled programs import, whatever the source looks like.
 NEVER_IMPORTED = re.compile(
     r"^_(posix_spawn\w*|execv\w*|execl\w*|fork|vfork|system|popen|LSOpen\w*|AESend\w*|dlopen|"
-    r"dlsym|NSClassFromString|NSSelectorFromString|socket|connect)$"
+    r"dlsym|NSClassFromString|NSSelectorFromString|socket|connect|objc_getClass|objc_lookUpClass|"
+    r"objc_getRequiredClass|objc_getMetaClass|sel_registerName|sel_getUid|class_getMethod\w*|"
+    r"method_\w+|object_getClass|NSGetSizeAndAlignment)$"
     r"|^_OBJC_CLASS_\$_(NSAppleScript|NSUserUnixTask|NSUserScriptTask|NSUserAppleScriptTask|"
     r"NSPasteboard|NSURLSession\w*|NSURLConnection)$")
 SYSTEM_ONLY = re.compile(r"^_OBJC_CLASS_\$_(NSTask|NSWorkspace)$")
@@ -1182,3 +1261,208 @@ def test_doctor_lists_the_app_and_one_broken_check_cannot_hide_the_rest(hearth_h
     assert checks["Nightly run"].status == doctor.FAIL
     assert "ZeroDivisionError" in checks["Nightly run"].detail
     assert "Knowledge base" in checks
+
+
+# --- from the verification round -----------------------------------------------------------------
+
+def _finishes(fn, seconds=10):
+    """Run fn in a thread; fail (instead of hanging the suite) if it doesn't return in time."""
+    import threading
+
+    box = {}
+
+    def go():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - reported below
+            box["error"] = e
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive(), "hung"
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _deep_binary_plist(depth=3000):
+    # A chain of one-element arrays, each pointing at the next: plistlib recurses into it.
+    ref_size = 2
+    objects = [bytes([0xA1]) + (i + 1).to_bytes(ref_size, "big") if i < depth - 1 else b"\x08"
+               for i in range(depth)]
+    offsets, pos = [], 8
+    for obj in objects:
+        offsets.append(pos)
+        pos += len(obj)
+    body = b"bplist00" + b"".join(objects)
+    table = b"".join(o.to_bytes(4, "big") for o in offsets)
+    trailer = (b"\x00" * 6 + bytes([4, ref_size]) + len(objects).to_bytes(8, "big")
+               + (0).to_bytes(8, "big") + len(body).to_bytes(8, "big"))
+    return body + table + trailer
+
+
+@pytest.mark.parametrize("kind", ["truncated", "fifo", "folder", "deep", "empty", "minute-text",
+                                  "hour-date", "hour-bool", "list-form", "hour-out-of-range"])
+def test_odd_nightly_plists_never_break_status_schedule_or_doctor(hearth_home, monkeypatch,
+                                                                  capsys, kind):
+    import datetime
+
+    path = scheduler.plist_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    good = {"Label": scheduler.LABEL, "StartCalendarInterval": {"Hour": 3, "Minute": 0}}
+    if kind == "truncated":
+        path.write_bytes(plistlib.dumps(good)[:60])
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "folder":
+        path.mkdir()
+    elif kind == "deep":
+        path.write_bytes(_deep_binary_plist())
+    elif kind == "empty":
+        path.write_bytes(b"")
+    else:
+        when = {"minute-text": {"Hour": 3, "Minute": "30"},
+                "hour-date": {"Hour": datetime.datetime(2026, 1, 1), "Minute": 0},
+                "hour-bool": {"Hour": True, "Minute": 0},
+                "list-form": [{"Hour": 3, "Minute": 0}],
+                "hour-out-of-range": {"Hour": 27, "Minute": 0}}[kind]
+        path.write_bytes(plistlib.dumps({**good, "StartCalendarInterval": when}))
+    monkeypatch.setattr(subprocess, "run", FakeLaunchctl(loaded=True))
+    assert _finishes(lambda: scheduler.status())["installed"]
+    assert _finishes(lambda: cli.main(["schedule"])) == 0
+    assert "unknown time" in capsys.readouterr().out
+    assert _finishes(lambda: cli.main(["status"])) in (0, 1)
+    assert "Nightly run: ?, loaded" in capsys.readouterr().out
+    assert _finishes(lambda: cli.main(["status", "--json"])) in (0, 1)
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["schedule"]["installed"] and doc["schedule"]["hour"] is None
+    assert json.loads(status.status_path().read_text())["schedule"]["hour"] is None
+    assert _finishes(lambda: doctor.check_nightly(config.load())).name == "Nightly run"
+
+
+def test_a_ctrl_c_before_the_action_gives_the_card_back(hearth_home, tmp_path, monkeypatch):
+    from hearth import cards
+
+    ran = []
+
+    class Recording(actions.Runner):
+        def write_note(self, name, body):
+            ran.append(name)
+            return "saved"
+
+    real, calls = status.publish, []
+
+    def interrupted_once(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(*a, **kw)
+    monkeypatch.setattr(status, "publish", interrupted_once)
+    with Store() as store:
+        [card_id] = seed_cards(store, 1, expires_at=time.time() + 86400)
+        with pytest.raises(KeyboardInterrupt):
+            cards.fire(store, card_id, Recording(kb_dir=tmp_path))
+        card = store.get_card(card_id)
+    assert ran == [] and card["status"] == "pending" and card["claimed_at"] is None
+
+
+def test_a_busy_status_file_never_holds_up_a_confirmed_action(hearth_home, tmp_path):
+    import fcntl
+    import threading
+
+    from hearth import cards
+
+    with Store() as store:
+        [card_id] = seed_cards(store, 1, expires_at=time.time() + 86400)
+        status.publish(config.load(), store)
+        lock = os.open(status.status_dir() / "status.lock", os.O_RDWR)
+        fcntl.flock(lock, fcntl.LOCK_EX)              # another Hearth process, stuck
+        ran = []
+
+        class Recording(actions.Runner):
+            def write_note(self, name, body):
+                ran.append(time.monotonic())
+                return "saved"
+        threading.Timer(3.0, lambda: os.close(lock)).start()   # lets the final refresh through
+        started = time.monotonic()
+        cards.fire(store, card_id, Recording(kb_dir=tmp_path))
+    assert ran and ran[0] - started < 2.0             # waited about a second, not for the lock
+
+
+def test_the_run_lock_always_says_who_holds_it(hearth_home):
+    from hearth import runlock
+
+    with runlock.hold("manual") as held:
+        for step in ("reading and triaging", "x" * 3, "updating the knowledge base"):
+            held.step(step)
+            info = runlock.holder()
+            assert info["pid"] == os.getpid() and info["step"] == step
+    assert runlock.holder() is None
+
+
+@needs_swift
+def test_a_run_without_a_pid_is_believed_for_a_day(harness):
+    got = ask(harness, "running", [
+        {"active": {}, "now": NOW, "published": NOW - 60},
+        {"active": {}, "now": NOW, "published": NOW - 25 * 3600},
+        {"active": {}, "now": NOW},
+        {"active": {"since": NOW - 60}, "now": NOW, "published": NOW - 30 * 3600}])
+    assert got == [None, False, False, None]
+
+
+@needs_swift
+def test_the_notes_path_may_not_hide_anything(harness, hearth_home, tmp_path):
+    with Store() as store:
+        doc = good_doc(store)
+    for path in ("/System/Applications/Calculator.app\x00", "/Users/x/kb\n", "/Users/x/\x7fkb"):
+        doc["kb"] = {"path": path, "exists": True, "protected": False}
+        assert menu(harness, (doc, healthy()))[0]["notes"] == "none", repr(path)
+
+
+def test_a_notes_folder_linked_into_desktop_is_protected(hearth_home):
+    desktop = Path.home() / "Desktop" / "notes"
+    desktop.mkdir(parents=True)
+    link = Path.home() / "Hearth Knowledge"
+    link.symlink_to(desktop)
+    cfg = config.load()
+    cfg.kb_path = str(link)
+    assert status._kb(cfg)["protected"] is True
+    cfg.kb_path = str(desktop.parent.parent / "Elsewhere")
+    assert status._kb(cfg)["protected"] is False
+
+
+def _python_next(hour, minute, now, tz):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(tz)
+    today = datetime.fromtimestamp(now, zone).date()
+    for offset in range(3):
+        day = today + timedelta(days=offset)
+        ts = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone).timestamp()
+        if ts > now:
+            break
+    local = datetime.fromtimestamp(ts, zone)
+    label = {0: "today", 1: "tomorrow"}.get((local.date() - today).days, local.strftime("%a"))
+    return {"ts": ts, "day": label, "time": local.strftime("%H:%M")}
+
+
+@needs_swift
+@pytest.mark.parametrize("tz, day", [
+    ("Australia/Lord_Howe", "2026-10-03"), ("Antarctica/Troll", "2026-03-28"),
+    ("America/Nuuk", "2026-03-28"), ("America/Santiago", "2026-09-05"),
+    ("Europe/Helsinki", "2026-03-28"), ("America/Havana", "2026-03-07"),
+    ("Europe/London", "2026-10-24"),
+])
+def test_the_next_run_across_clock_changes(harness, tz, day):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    start = datetime.fromisoformat(f"{day}T00:00").replace(tzinfo=ZoneInfo(tz)).timestamp()
+    cases = [{"hour": h, "minute": m, "now": start + k * 1800}
+             for k in range(0, 96, 5) for h, m in ((0, 0), (0, 30), (1, 30), (2, 0), (2, 30),
+                                                   (3, 0), (22, 0), (23, 0))]
+    got = ask(harness, "next", cases, tz=tz)
+    want = [_python_next(c["hour"], c["minute"], c["now"], tz) for c in cases]
+    for case, swift, python in zip(cases, got, want):
+        assert swift == python, case

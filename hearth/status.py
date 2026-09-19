@@ -17,14 +17,12 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import plistlib
 import sys
 import tempfile
 import time
 from pathlib import Path
-from xml.parsers.expat import ExpatError
 
-from . import __version__, config, runlock, scheduler
+from . import __version__, agents, config, runlock, scheduler
 from .store import Store
 
 SCHEMA = 1
@@ -72,22 +70,24 @@ def _run_view(row: dict | None) -> dict | None:
 
 def _schedule(cfg: config.Config) -> dict:
     path = scheduler.plist_path()
-    info = {"installed": path.exists(), "plist_mtime": None, "hour": None, "minute": None,
-            "require_ac_power": cfg.schedule.require_ac_power}
+    info = {"installed": os.path.lexists(path), "plist_mtime": None, "hour": None,
+            "minute": None, "require_ac_power": cfg.schedule.require_ac_power}
     if info["installed"]:
         try:
             info["plist_mtime"] = path.stat().st_mtime
-            when = plistlib.loads(path.read_bytes()).get("StartCalendarInterval", {})
-            info["hour"], info["minute"] = when.get("Hour"), when.get("Minute")
-        except (OSError, ValueError, AttributeError, ExpatError):
-            pass                                  # a damaged plist: installed, time unknown
+        except OSError:
+            pass
+        # A damaged or odd plist: installed, time unknown.
+        info["hour"], info["minute"] = scheduler.start_time(agents.read_plist(path))
     return info
 
 
 def _kb(cfg: config.Config) -> dict:
     kb = cfg.kb_dir
     home = config.home_dir()
-    protected = any(kb == home / p or home / p in kb.parents for p in PROTECTED)
+    # By the path as written and by where it really is (a link into Desktop is in Desktop).
+    places = {kb, Path(os.path.realpath(kb))}
+    protected = any(k == home / p or home / p in k.parents for k in places for p in PROTECTED)
     try:
         exists = kb.is_dir()
     except OSError:
@@ -308,13 +308,14 @@ def write(snap: dict) -> Path:
     return _locked(lambda: snap)[1]
 
 
-def publish(cfg: config.Config, store: Store) -> dict:
+def publish(cfg: config.Config, store: Store, wait: float | None = None) -> dict:
     """Take a snapshot and publish it, both while holding status.lock: of two writers, the one
-    that looked last writes last, so an older view never lands over a newer one."""
-    return _locked(lambda: snapshot(cfg, store))[0]
+    that looked last writes last, so an older view never lands over a newer one. `wait`:
+    give up (TimeoutError) if the lock isn't free within that many seconds."""
+    return _locked(lambda: snapshot(cfg, store), wait)[0]
 
 
-def _locked(make) -> tuple[dict, Path]:
+def _locked(make, wait: float | None = None) -> tuple[dict, Path]:
     """Replace status.json atomically (mode 0600, in a 0700 folder), one writer at a time."""
     folder = status_dir()
     config.ensure_private_dir(config.data_dir())
@@ -322,7 +323,18 @@ def _locked(make) -> tuple[dict, Path]:
     lock = os.open(folder / "status.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
                    config.FILE_MODE)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if wait is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("status.lock is busy") from None
+                    time.sleep(0.02)
         snap = make()
         fd, tmp = tempfile.mkstemp(prefix=".status.", suffix=".tmp", dir=folder)
         try:
@@ -340,15 +352,23 @@ def _locked(make) -> tuple[dict, Path]:
     return snap, status_path()
 
 
-def refresh(cfg: config.Config | None = None, store: Store | None = None) -> None:
-    """Best effort: publish a fresh snapshot. Never raises; a failure is one line on stderr,
-    because a run must not fail over its status display."""
-    try:
-        cfg = cfg or config.load()
-        if store is not None:
-            publish(cfg, store)
-        else:
-            with Store() as own:
-                publish(cfg, own)
-    except Exception as e:  # noqa: BLE001 - see the docstring
-        print(f"(status not updated: {type(e).__name__})", file=sys.stderr)
+def refresh(cfg: config.Config | None = None, store: Store | None = None,
+            wait: float | None = None) -> None:
+    """Best effort: publish a fresh snapshot, trying once more after a moment if that fails
+    (a busy database, say): the menu bar reads a run that vanished without a last word as
+    interrupted. Never raises an error; a failure is one line on stderr, because a run must
+    not fail over its status display. `wait`: see publish."""
+    for attempt in (1, 2):
+        try:
+            cfg = cfg or config.load()
+            if store is not None:
+                publish(cfg, store, wait)
+            else:
+                with Store() as own:
+                    publish(cfg, own, wait)
+            return
+        except Exception as e:  # noqa: BLE001 - see the docstring
+            if attempt == 2 or isinstance(e, TimeoutError):
+                print(f"(status not updated: {type(e).__name__})", file=sys.stderr)
+                return
+            time.sleep(0.2)

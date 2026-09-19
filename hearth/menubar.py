@@ -29,7 +29,6 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from xml.parsers.expat import ExpatError
 
 from . import __version__, agents, config
 
@@ -175,9 +174,9 @@ def installed_hash(bundle: Path | None = None) -> str | None:
     try:
         if not _private(path, stat.S_ISREG):
             return None
-        value = plistlib.loads(path.read_bytes()).get("HearthSourceHash")
-    except (OSError, ValueError, AttributeError, ExpatError):
+    except OSError:
         return None
+    value = (agents.read_plist(path) or {}).get("HearthSourceHash")
     return value if isinstance(value, str) else None
 
 

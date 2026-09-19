@@ -114,8 +114,7 @@ struct MenuState: Equatable {
                 nextRun = "Nightly run: not loaded"
             } else if let next = clock.next(hour: hour, minute: doc.schedule.minute ?? 0,
                                             after: now) {
-                let day = clock.dayOffset(next, now: now) == 0 ? "today" : "tomorrow"
-                nextRun = "Next nightly run: \(day) \(clock.time(next))"
+                nextRun = "Next nightly run: \(clock.day(next, now: now)) \(clock.time(next))"
                     + (doc.schedule.requireAC ? " (on AC power)" : "")
             }
         }
@@ -151,6 +150,7 @@ struct MenuState: Equatable {
     static func plainFolder(_ path: String) -> Bool {
         let parts = path.split(separator: "/")
         guard path.hasPrefix("/"), !parts.contains(".."), !parts.contains("."),
+              !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
               let last = parts.last else { return false }
         let ext = (String(last) as NSString).pathExtension.lowercased()
         return ext.isEmpty || !packageExtensions.contains(ext)

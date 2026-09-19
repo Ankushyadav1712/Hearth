@@ -442,6 +442,12 @@ class Store:
             cur = self.conn.execute(sql, args)
         return cur.rowcount == 1
 
+    def release_card(self, card_id: int) -> None:
+        """Give back a claim that ran nothing (stopped before the action started)."""
+        with self.tx():
+            self.conn.execute("UPDATE cards SET status='pending', claimed_at=NULL "
+                              "WHERE id=? AND status='approved'", (card_id,))
+
     def finish_card(self, card_id: int, status: str, result: str) -> None:
         with self.tx():
             self.conn.execute(

@@ -551,8 +551,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     sched = snap["schedule"]
     if sched["installed"]:
         state = {True: "loaded", False: "NOT loaded", None: "?"}[job_loaded]
-        at = (f"{sched['hour']:02d}:{sched['minute'] or 0:02d}"
-              if isinstance(sched["hour"], int) else "?")
+        hour, minute = sched["hour"], sched["minute"]
+        at = f"{hour:02d}:{minute:02d}" if type(hour) is int and type(minute) is int else "?"
         print(f"Nightly run: {at}, {state}"
               + (" (on AC power only)" if sched["require_ac_power"] else ""))
     else:
@@ -608,7 +608,10 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     if not state["installed"]:
         print("The nightly run is not scheduled. Add it with `hearth schedule install`.")
         return 0
-    print(f"Scheduled at {state['hour']:02d}:{state['minute']:02d} as {state['user']} "
+    hour, minute = state["hour"], state["minute"]
+    at = (f"{hour:02d}:{minute:02d}" if type(hour) is int and type(minute) is int
+          else "an unknown time (the plist is damaged: `hearth schedule install` rewrites it)")
+    print(f"Scheduled at {at} as {state['user']} "
           f"({'loaded' if state['loaded'] else 'not loaded — try reinstalling'})")
     print(f"  agent: {state['path']}")
     print(f"  log:   {state['log']}")

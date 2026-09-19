@@ -80,7 +80,8 @@ def hold(origin: str, wait: float = WAIT):
         try:
             yield held
         finally:
-            os.ftruncate(fd, 0)
+            # Unlocked without emptying the file first: a look while it was empty but still
+            # locked would read "a run, no details". What's left is only read under the lock.
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
@@ -95,10 +96,11 @@ class Held:
 
     def step(self, name: str) -> None:
         self.info["step"] = name
+        data = json.dumps(self.info).encode()
         try:
-            os.ftruncate(self._fd, 0)
-            os.lseek(self._fd, 0, os.SEEK_SET)
-            os.write(self._fd, json.dumps(self.info).encode())
+            # Written over the old text, then cut to length: never empty in between.
+            os.pwrite(self._fd, data, 0)
+            os.ftruncate(self._fd, len(data))
         except OSError:
             pass                        # only the status display loses the step name
 
@@ -113,7 +115,12 @@ def holder() -> dict | None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return _read(fd) or {}
+            for _ in range(3):              # a holder that has only just taken the lock
+                info = _read(fd)
+                if info:
+                    return info
+                time.sleep(0.02)
+            return {}
         fcntl.flock(fd, fcntl.LOCK_UN)
         return None
     finally:

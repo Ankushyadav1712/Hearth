@@ -6,10 +6,13 @@ import Foundation
 enum Liveness {
     static let unknownFor = 24.0 * 3600      // a run recorded without a pid is believed this long
 
-    /// Nil when it can't be told (a run recorded without a pid, recently).
-    static func running(_ active: ActiveRun, now: Double) -> Bool? {
+    /// Nil when it can't be told: a run recorded without a pid (Hearth looked just as it
+    /// began), believed for a day from when it began, or failing that from when status.json
+    /// was written.
+    static func running(_ active: ActiveRun, now: Double, published: Double?) -> Bool? {
         guard let pid = active.pid else {
-            return (active.since.map { now - $0 < unknownFor } ?? false) ? nil : false
+            let seen = active.since ?? published
+            return (seen.map { now - $0 < unknownFor } ?? false) ? nil : false
         }
         return processRuns(pid: pid, since: active.since)
     }

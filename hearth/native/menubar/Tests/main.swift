@@ -10,7 +10,8 @@ import Foundation
 //   harness menu    < cases     the MenuState for each {status, live}
 //   harness load    FILE...     what reading each file as status.json gives
 //   harness format  < cases     Clock.when and Clock.stamp for each {ts, now}
-//   harness running < cases     Liveness.running for each {active, now} (true/false/null)
+//   harness running < cases     Liveness.running for each {active, now, published}
+//   harness next    < cases     the next run for each {hour, minute, now}: {ts, day, time}
 //   harness alive PID [SINCE]   whether that process could be a run that started at SINCE
 //
 // Times are formatted in the process's time zone (TZ), like Python's time.localtime.
@@ -183,8 +184,15 @@ case "format":
 case "running":
     emit(JSON(readInput()).array.map { item -> Any in
         nullable(ActiveRun(item["active"]).flatMap {
-            Liveness.running($0, now: item["now"].number ?? 0)
+            Liveness.running($0, now: item["now"].number ?? 0, published: item["published"].number)
         })
+    })
+case "next":
+    emit(JSON(readInput()).array.map { item -> Any in
+        let now = item["now"].number ?? 0
+        guard let ts = clock.next(hour: item["hour"].int ?? -1, minute: item["minute"].int ?? -1,
+                                  after: now) else { return NSNull() }
+        return ["ts": ts, "day": clock.day(ts, now: now), "time": clock.time(ts)] as [String: Any]
     })
 case "alive":
     let since = arguments.count > 3 ? Double(arguments[3]) : nil

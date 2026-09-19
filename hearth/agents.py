@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -48,6 +49,26 @@ def write_plist(path: Path, data: dict) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def read_plist(path: Path, limit: int = 1 << 20) -> dict | None:
+    """A plist's contents, or None if it isn't a small regular file holding a dictionary:
+    missing, damaged, too deep, a pipe (which would hang a plain read), anything odd."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        with os.fdopen(os.dup(fd), "rb") as f:
+            data = plistlib.loads(f.read(limit + 1))
+    except Exception:  # noqa: BLE001 - damaged in any way (ExpatError, RecursionError...)
+        return None
+    finally:
+        os.close(fd)
+    return data if isinstance(data, dict) else None
 
 
 def load(path: Path, label: str, runner=None) -> None:

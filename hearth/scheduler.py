@@ -13,12 +13,10 @@ from __future__ import annotations
 
 import getpass
 import os
-import plistlib
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from xml.parsers.expat import ExpatError
 
 from . import agents, config
 
@@ -106,24 +104,31 @@ def installed(home: Path | None = None) -> bool:
     return plist_path(home).exists()
 
 
+def start_time(plist: dict | None) -> tuple[int | None, int | None]:
+    """The hour and minute a job plist starts at: whole numbers in range, or None (a damaged
+    or hand-edited plist, or launchd's list form)."""
+    when = (plist or {}).get("StartCalendarInterval")
+    if not isinstance(when, dict):
+        return None, None
+
+    def clock(value, top):
+        return value if type(value) is int and 0 <= value <= top else None
+    hour, minute = clock(when.get("Hour"), 23), clock(when.get("Minute"), 59)
+    return (hour, minute) if hour is not None and minute is not None else (None, None)
+
+
 def status(runner=None, home: Path | None = None) -> dict:
     path = plist_path(home)
-    if not path.exists():
+    if not os.path.lexists(path):
         return {"installed": False, "loaded": False, "path": str(path)}
-    try:
-        data = plistlib.loads(path.read_bytes())
-        when = data.get("StartCalendarInterval", {})
-        if not isinstance(when, dict):
-            when = {}
-    except (OSError, ValueError, AttributeError, ExpatError):
-        when = {}
+    hour, minute = start_time(agents.read_plist(path))
     loaded = agents.loaded(LABEL, runner)
     return {
         "installed": True,
         "loaded": loaded,
         "path": str(path),
-        "hour": when.get("Hour"),
-        "minute": when.get("Minute"),
+        "hour": hour,
+        "minute": minute,
         "log": str(log_path()),
         "user": getpass.getuser(),
     }
