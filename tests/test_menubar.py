@@ -597,6 +597,7 @@ FORBIDDEN = [re.escape(word) for word in (
     r"\s*\(",
     r"\bURL\s*(?:\.init)?\s*\(\s*string",                  # a URL from text: a web address
     r"setValue\([^)]*forKey",                              # key-value coding, not a header
+    r"\bURL\s*\((?!\s*fileURLWithPath:)", r"\bURL\.init\s*\(", r"\bNSURL\s*\(",  # files only
     r"(?:\.init|\b[A-Z]\w*)\s*\(\s*contentsOf\s*:",         # Data(contentsOf:) and the like
 ]
 
@@ -634,7 +635,10 @@ def test_the_app_talks_only_to_its_own_helper_on_this_mac():
     assert client.count("session.dataTask(with: call)") == 1
     assert "helper.url(request)" in client and 'forHTTPHeaderField: "x-hearth-token"' in client
     for setting in ("connectionProxyDictionary = [:]", "urlCache = nil",
-                    "httpCookieStorage = nil", "httpShouldSetCookies = false"):
+                    "httpCookieStorage = nil", "httpShouldSetCookies = false",
+                    "willPerformHTTPRedirection", "completionHandler(nil)",
+                    "Liveness.processRuns(pid: helper.pid, since: helper.startedAt)",
+                    "helper.answers(pong)", "http.url?.port == helper.port"):
         assert setting in client, setting
 
 
@@ -1112,7 +1116,7 @@ def test_hearth_app_install_reports_a_failure(tools, hearth_home, monkeypatch, c
         capsys.readouterr().err
     tools.compile_error, tools.bootstrap = None, 5
     assert cli.main(["app", "install"]) == 1
-    assert "macOS wouldn't start it" in capsys.readouterr().err
+    assert "macOS wouldn't load its login item (ai.hearth.menubar" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("setup, level, words", [
@@ -2052,3 +2056,210 @@ def test_the_apps_requests_do_what_they_say_against_the_real_helper(harness, hea
         time.sleep(0.05)
     with Store() as store:
         assert store.last_run(origin="menubar") is not None
+
+
+def test_a_helper_that_wont_load_still_leaves_the_app_set_up(tools, hearth_home, monkeypatch,
+                                                           capsys):
+    class HelperRefused(FakeTools):
+        def __call__(self, args, **kw):
+            if args[1:2] in (["bootstrap"], ["load"]) and "dashboard" in str(args[-1]):
+                return subprocess.CompletedProcess(args, 5, "", "Bootstrap failed: 5")
+            return super().__call__(args, **kw)
+    refused = HelperRefused()
+    monkeypatch.setattr(subprocess, "run", refused)
+    assert cli.main(["app", "install"]) == 1
+    out, err = capsys.readouterr()
+    assert "Built and installed" in out and "its helper:" in out
+    assert "wouldn't load the helper (ai.hearth.dashboard" in err
+    assert menubar.agent_path().exists() and menubar.helper_agent_path().exists()
+    loads = [c[-1] for c in refused.by(agents.LAUNCHCTL) if c[1] == "bootstrap"]
+    assert loads[-1] == str(menubar.agent_path())            # the app's login item still loaded
+
+
+def test_the_panel_never_acts_on_a_stray_click_or_key():
+    view = sources()["UI/MenuView.swift"]
+    assert ".defaultAction" not in view                       # Return never acts
+    start = view.index("case .confirming:")
+    confirming = view[start:view.index("case .working:", start)]
+    assert confirming.index('Button("Cancel")') < confirming.index("actions.confirmRun")
+    assert ".keyboardShortcut(.cancelAction)" in confirming   # Esc cancels
+    assert "Text(verbatim: card.verb)" in confirming          # the button says what will happen
+    assert view.count("actions.confirmRun") == 1              # and only it confirms
+
+
+@needs_swift
+def test_a_quick_second_or_third_click_on_run_does_not_confirm(harness):
+    d = "a" * 64
+    got = flow(harness, {"op": "ask", "digest": d, "now": 10},
+               {"op": "confirm", "current": d, "now": 10.2},        # the rest of a double click
+               {"op": "confirm", "current": d, "now": 10.4},        # a triple click
+               {"op": "confirm", "current": d, "now": 11})          # a real second click
+    assert [g["phase"] for g in got] == ["confirming", "confirming", "confirming", "working"]
+    assert [bool(g.get("request")) for g in got] == [False, False, False, True]
+
+
+@needs_swift
+def test_only_the_helpers_own_ok_counts(harness):
+    d = "a" * 64
+    for answer in ({"status": 200, "body": "<html>hello</html>"},
+                   {"status": 200, "body": '{"ok": "yes"}'},
+                   {"status": 204, "body": ""}, {"status": 302, "body": ""}):
+        got = flow(harness, {"op": "ask", "digest": d, "now": 0},
+                   {"op": "confirm", "current": d, "now": 1}, {"op": "answer", **answer})
+        assert got[-1]["phase"].startswith("failed"), answer
+    lost = flow(harness, {"op": "ask", "digest": d, "now": 0},
+                {"op": "confirm", "current": d, "now": 1}, {"op": "answer", "lost": True})
+    assert lost[-1]["phase"].startswith("failed: No answer") and "may have run" in \
+        lost[-1]["phase"]
+    helper = {"schema": 1, "pid": 4242, "port": 50123, "token": TOKEN32}
+    assert ask(harness, "pong", [
+        {"helper": helper, "status": 200, "body": '{"ok": true, "pid": 4242}'},
+        {"helper": helper, "status": 200, "body": '{"ok": true, "pid": 999}'},    # someone else
+        {"helper": helper, "status": 200, "body": '{"ok": true}'},
+        {"helper": helper, "status": 200, "body": "<html>ok</html>"},
+        {"helper": helper, "status": 500, "body": '{"ok": true, "pid": 4242}'}]) == \
+        [True, False, False, False, False]
+
+
+@needs_swift
+def test_outcomes_fade_and_so_does_helper_down(harness, hearth_home):
+    with Store() as store:
+        doc = good_doc(store)
+    got = ask(harness, "menu", [
+        {"status": doc, "live": healthy(), "interaction": {
+            "run_now": "done", "run_now_at": NOW - 60, "reload": "failed", "reload_at": NOW - 60,
+            "helper_down": True, "helper_down_at": NOW - 60}},
+        {"status": doc, "live": healthy(), "interaction": {
+            "run_now": "done", "run_now_at": NOW - 121, "reload": "failed",
+            "reload_at": NOW - 121, "helper_down": True, "helper_down_at": NOW - 301}},
+    ], tz="UTC")
+    fresh, stale = got
+    assert [w["id"] for w in fresh["warnings"]] == ["helper-down"]
+    assert stale["warnings"] == [] and stale["can_run_now"]
+
+
+# --- the helper: what reaches it, how long it lives, what it logs ------------------------------------
+
+def test_a_page_on_another_local_port_cant_act_with_the_cookie(hearth_home):
+    client = web_client(config.load(), cookie="hearth_token_51234")
+    client.cookies.set("hearth_token_51234", TOKEN32)
+    with Store() as store:
+        card = note_card(store)
+    for headers in ({"origin": "http://127.0.0.1:8000"}, {"sec-fetch-site": "same-site"}, {}):
+        refused = client.post(f"/api/cards/{card}/dismiss", headers=headers)
+        assert refused.status_code == 403, headers
+    assert client.post("/api/run", headers={"origin": "http://localhost:3000"}).status_code == 403
+    assert client.get("/api/state").status_code == 200           # reading: the cookie is enough
+    own = client.post(f"/api/cards/{card}/dismiss", headers={"origin": "http://testserver"})
+    assert own.status_code == 200                                # the dashboard's own page
+    with Store() as store:
+        other = note_card(store, fp="z")
+    assert client.post(f"/api/cards/{other}/dismiss",
+                       headers={"x-hearth-token": TOKEN32}).status_code == 200   # the app
+
+
+def test_the_helper_answers_only_to_its_own_address(hearth_home):
+    client = web_client(config.load(), hosts=frozenset({"127.0.0.1:51234"}))
+    auth = {"x-hearth-token": TOKEN32}
+    assert client.get("/api/ping", headers={**auth, "host": "evil.example:51234"}).status_code == 421
+    assert client.get("/api/ping", headers={**auth, "host": "127.0.0.1:51234"}).status_code == 200
+
+
+def test_the_helper_follows_config_changes(hearth_home):
+    from hearth.web import app as web
+
+    config.write_default()
+    client = TestClient_live()
+    auth = {"x-hearth-token": TOKEN32}
+    assert client.get("/api/state", headers=auth).json()["cloud"]["enabled"] is False
+    path = config.config_path()
+    text = re.sub(r"(\[llm\.cloud\][^\[]*?)enabled = false", r"\1enabled = true",
+                  path.read_text(), count=1)
+    assert text != path.read_text()
+    path.write_text(text)
+    assert client.get("/api/state", headers=auth).json()["cloud"]["enabled"] is True
+    path.write_text("this is not toml [")                       # broken: the last good one stays
+    assert client.get("/api/state", headers=auth).json()["cloud"]["enabled"] is True
+    del web
+
+
+def TestClient_live():
+    from fastapi.testclient import TestClient
+
+    from hearth.web import app as web
+    from test_kb import FakeWriterModel
+
+    return TestClient(web.create_app(None, TOKEN32, model_factory=FakeWriterModel))
+
+
+def test_only_what_you_do_keeps_the_helper_alive(hearth_home):
+    from hearth.web.app import Activity
+
+    now = [0.0]
+    activity = Activity(clock=lambda: now[0])
+    client = web_client(config.load(), activity=activity)
+    auth = {"x-hearth-token": TOKEN32}
+    now[0] = 100.0
+    client.get("/api/ping")                                  # no token: not use
+    client.get("/api/state", headers=auth)                   # the open page's poll: not use
+    assert activity.idle_for(running=False) == 100.0
+    client.get("/api/cards", headers=auth)                   # looking at cards: use
+    assert activity.idle_for(running=False) == 0.0
+
+
+def test_an_unexpected_failure_is_told_in_fixed_words(hearth_home, monkeypatch, capsys):
+    from hearth import cards
+    from hearth.web import app as web
+
+    def broken(*a, **kw):
+        raise RuntimeError("ZEBRA-CANARY secret title")
+    monkeypatch.setattr(cards, "fire", broken)
+    monkeypatch.setattr(cards, "dismiss", broken)
+    client = web_client(config.load(), events=web._log_event)
+    auth = {"x-hearth-token": TOKEN32}
+    fired = client.post(f"/api/cards/3/fire?expect={'a' * 64}", headers=auth)
+    dismissed = client.post("/api/cards/3/dismiss", headers=auth)
+    assert fired.status_code == dismissed.status_code == 500
+    assert fired.json()["error"] == dismissed.json()["error"] == "it failed (RuntimeError)"
+    out, err = capsys.readouterr()
+    assert "ZEBRA" not in out + err
+    assert [line.split(" ", 2)[2] for line in out.strip().splitlines()] == [
+        "fire card=3 error RuntimeError", "dismiss card=3 error RuntimeError"]
+
+
+def test_a_note_that_cant_be_written_says_so_without_its_name(hearth_home, tmp_path):
+    drafts = tmp_path / "Drafts"
+    drafts.mkdir()
+    drafts.chmod(0o500)
+    try:
+        with pytest.raises(actions.ActionError) as e:
+            actions.Runner(kb_dir=tmp_path).write_note("ZEBRA secret.md", "body")
+    finally:
+        drafts.chmod(0o700)
+    assert "ZEBRA" not in str(e.value) and "couldn't write the note" in str(e.value)
+
+
+def test_the_helper_cleans_up_when_launchd_stops_it(hearth_home, tmp_path):
+    import signal
+
+    from hearth.web import app as web
+
+    log = tmp_path / "dashboard.log"
+    with open(log, "w") as out:
+        child = subprocess.Popen([sys.executable, "-m", "hearth", "serve", "--background",
+                                  "--idle-minutes", "10"], stdout=out, stderr=out)
+    try:
+        deadline = time.time() + 30
+        while not web.helper_path().exists():
+            assert child.poll() is None and time.time() < deadline, log.read_text()
+            time.sleep(0.05)
+        info = json.loads(web.helper_path().read_text())
+        assert info["pid"] == child.pid
+        child.send_signal(signal.SIGTERM)                 # launchctl bootout, logging out
+        child.wait(20)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert not web.helper_path().exists()
+    assert log.read_text().strip().splitlines()[-1].endswith("stop SIGTERM")

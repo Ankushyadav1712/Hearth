@@ -634,8 +634,9 @@ def cmd_app(args: argparse.Namespace) -> int:
         except menubar.AppError as e:
             print(f"Could not install the menu-bar app: {e}", file=sys.stderr)
             return 1
-        except RuntimeError as e:                    # launchctl refused the login item
-            print(f"The app is in place, but macOS wouldn't start it: {e}", file=sys.stderr)
+        except RuntimeError as e:                    # launchctl refused the app's login item
+            print(f"The app is in place, but macOS wouldn't load its login item ({e}).",
+                  file=sys.stderr)
             return 1
         except OSError as e:
             where = f" ({e.filename})" if e.filename else ""
@@ -646,10 +647,19 @@ def cmd_app(args: argparse.Namespace) -> int:
               + f" in {done.seconds:.0f} s. Look for the flame in the menu bar.")
         print(f"  app:        {done.bundle}")
         print(f"  login item: {done.agent} (starts it when you log in)")
-        print("  It holds no macOS permissions: it reads Hearth's status file and asks launchd "
-              "whether the nightly job is loaded, nothing else.")
+        print(f"  its helper: {menubar.helper_agent_path()} (started only when the menu acts)")
+        print("  The app holds no macOS permissions. It reads Hearth's status file and asks "
+              "launchd whether the nightly job is loaded; running a card, Run now and switching "
+              "the nightly run back on are done by the helper, as the same Python as the "
+              "nightly job.")
         print("  Quit it from its menu; `hearth app open` starts it again, "
-              "`hearth app uninstall` removes it.")
+              "`hearth app uninstall` removes both.")
+        if done.helper_problem:
+            print(f"\n  ! macOS wouldn't load the helper ({done.helper_problem}). The menu shows "
+                  "everything, but can't act until it loads: it may be switched off in System "
+                  "Settings → General → Login Items & Extensions; `hearth app install` again "
+                  "retries.", file=sys.stderr)
+            return 1
         return 0
 
     if args.action == "uninstall":

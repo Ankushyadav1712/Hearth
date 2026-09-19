@@ -228,10 +228,12 @@ struct MenuView: View {
         let phase = state.flows[card.id] ?? .idle
         switch phase {
         case .confirming:
+            // Cancel where Run… was, so the rest of a quick double click cancels; the button
+            // that acts names what will happen, and none is the default (Return does nothing).
             HStack(spacing: 8) {
-                Button { actions.confirmRun(card.id) } label: { Text(verbatim: card.verb) }
                 Button("Cancel") { actions.cancelRun(card.id) }
                     .keyboardShortcut(.cancelAction)
+                Button { actions.confirmRun(card.id) } label: { Text(verbatim: card.verb) }
             }
             .controlSize(.small)
             .padding(.top, 2)

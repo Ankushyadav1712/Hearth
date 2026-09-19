@@ -15,6 +15,9 @@ struct CardFlow: Equatable {
     }
 
     static let ttl = 120.0
+    /// The confirm button takes the place of Run…, so the rest of a quick double or triple
+    /// click would land on it: a confirmation counts only after a moment to read the button.
+    static let settle = 0.6
 
     var phase: Phase = .idle
 
@@ -36,6 +39,7 @@ struct CardFlow: Equatable {
             phase = .expired
             return nil
         }
+        guard now - since >= CardFlow.settle else { return nil }      // still confirming
         guard let current, current == digest,
               let request = HelperRequest.fire(card: card, digest: digest, at: now) else {
             phase = .changed
@@ -61,6 +65,9 @@ struct CardFlow: Equatable {
         switch result {
         case .helperDown:
             phase = .failed("Hearth's helper didn't start, so nothing was run.")
+        case .noAnswer:
+            phase = .failed("No answer from Hearth's helper: it may have run. Look for it (and at "
+                            + "this card) before trying again.")
         case .answered(let response) where response.ok:
             phase = .done(Clean.text(response.result ?? "Done."))
         case .answered(let response) where response.changed:
@@ -82,6 +89,8 @@ enum Activity: Equatable {
         switch result {
         case .helperDown:
             return .failed("Hearth's helper didn't start.")
+        case .noAnswer:
+            return .failed("No answer from Hearth's helper: it may have been done.")
         case .answered(let response) where response.ok:
             return .done(done)
         case .answered(let response):
@@ -97,16 +106,59 @@ struct Notice: Equatable {
     var at: Double
 }
 
-/// What the user has set going from the menu, alongside what status.json says.
+/// What the user has set going from the menu, alongside what status.json says. Outcomes are
+/// shown for a while, then go: the menu shouldn't say "Started." an hour later.
 struct Interaction: Equatable {
     static let noticeFor = 600.0
+    static let outcomeFor = 120.0
+    static let helperDownFor = 300.0
 
     var flows: [Int: CardFlow] = [:]
     var dismissing: Set<Int> = []
-    var runNow: Activity = .idle
-    var reload: Activity = .idle
-    var helperDown = false
+    private(set) var runNow: Activity = .idle
+    private(set) var reload: Activity = .idle
+    private(set) var helperDown = false
     var notices: [Notice] = []
+    private(set) var runNowAt = 0.0
+    private(set) var reloadAt = 0.0
+    private(set) var helperDownAt = 0.0
+
+    mutating func setRunNow(_ activity: Activity, now: Double) {
+        runNow = activity
+        runNowAt = now
+    }
+
+    mutating func setReload(_ activity: Activity, now: Double) {
+        reload = activity
+        reloadAt = now
+    }
+
+    /// After every request: was the helper there? (Only "not reached" says it wasn't.)
+    mutating func heard(_ result: HelperResult, now: Double) {
+        helperDown = result == .helperDown
+        if helperDown { helperDownAt = now }
+    }
+
+    mutating func helperMissing(now: Double) {
+        helperDown = true
+        helperDownAt = now
+    }
+
+    /// As it should be shown at `now`: finished outcomes and a helper-down warning fade.
+    func current(now: Double) -> Interaction {
+        var out = self
+        func fade(_ activity: Activity, since: Double) -> Activity {
+            switch activity {
+            case .done, .failed: return now - since > Interaction.outcomeFor ? .idle : activity
+            default: return activity
+            }
+        }
+        out.runNow = fade(runNow, since: runNowAt)
+        out.reload = fade(reload, since: reloadAt)
+        out.helperDown = helperDown && now - helperDownAt <= Interaction.helperDownFor
+        out.notices = notices.filter { now - $0.at < Interaction.noticeFor }
+        return out
+    }
 
     mutating func note(_ text: String, now: Double) {
         notices.append(Notice(text: Clean.text(text), at: now))

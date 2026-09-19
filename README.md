@@ -277,7 +277,8 @@ Hearth's status file, asks launchd whether the nightly job is loaded, and asks H
 to do anything that acts. The helper is `hearth serve --background`, started by launchd when
 the menu needs it (login item `ai.hearth.dashboard`) as the same Python as the nightly job, so
 it uses the permissions you already gave that one; it listens only on this Mac, on a random
-port with its own token, and stops after ten idle minutes. The first time a card creates a
+port with its own token, follows your config as you change it, and stops after ten minutes
+without use (a dashboard tab left open doesn't count; reopen it from the menu). The first time a card creates a
 reminder, an event or a Mail draft, macOS asks once whether that Python may control Reminders,
 Calendar or Mail (and again after a Python upgrade). Its log, `~/.hearth/logs/dashboard.log`,
 holds what was done and how it went, never card text.

@@ -161,17 +161,18 @@ final class AppModel: ObservableObject, MenuActions {
         rebuild()
         helper.send(request) { [weak self] result in
             guard let self else { return }
-            self.interaction.helperDown = result == .helperDown
+            self.interaction.heard(result, now: self.now)
             self.interaction.flows[id]?.finished(result)
             switch self.interaction.flows[id]?.phase {
             case .done(let what)?:
                 self.interaction.note("\(name): \(what)", now: self.now)
                 self.interaction.flows[id] = nil
-            case .failed(let why)? where result != .helperDown:
+            case .failed(let why)? where result != .helperDown && result != .noAnswer:
+                // The helper said no, and marked the card failed: it has left the list.
                 self.interaction.note("\(name) didn't run: \(why)", now: self.now)
                 self.interaction.flows[id] = nil
             default:
-                break
+                break                       // still waiting: say it on the card itself
             }
             self.reload()
         }
@@ -186,7 +187,7 @@ final class AppModel: ObservableObject, MenuActions {
         helper.send(.dismiss(card: id)) { [weak self] result in
             guard let self else { return }
             self.interaction.dismissing.remove(id)
-            self.interaction.helperDown = result == .helperDown
+            self.interaction.heard(result, now: self.now)
             if case .failed(let why) = Activity.from(result, done: "") {
                 self.interaction.note("\(name) wasn't dismissed: \(why)", now: self.now)
             }
@@ -196,24 +197,25 @@ final class AppModel: ObservableObject, MenuActions {
 
     func runNow() {
         guard state.canRunNow else { return }
-        interaction.runNow = .working
+        interaction.setRunNow(.working, now: now)
         rebuild()
         helper.send(.runNow) { [weak self] result in
             guard let self else { return }
-            self.interaction.helperDown = result == .helperDown
-            self.interaction.runNow = Activity.from(result, done: "Started.")
+            self.interaction.heard(result, now: self.now)
+            self.interaction.setRunNow(Activity.from(result, done: "Started."), now: self.now)
             self.reload()
         }
     }
 
     func reloadNightly() {
         guard state.canReload else { return }
-        interaction.reload = .working
+        interaction.setReload(.working, now: now)
         rebuild()
         helper.send(.reloadNightly) { [weak self] result in
             guard let self else { return }
-            self.interaction.helperDown = result == .helperDown
-            self.interaction.reload = Activity.from(result, done: "The nightly run is on again.")
+            self.interaction.heard(result, now: self.now)
+            self.interaction.setReload(Activity.from(result, done: "The nightly run is on again."),
+                                       now: self.now)
             self.checkJob()
             self.reload()
         }
@@ -222,8 +224,13 @@ final class AppModel: ObservableObject, MenuActions {
     func openDashboard() {
         helper.dashboard { [weak self] found in
             guard let self else { return }
-            self.interaction.helperDown = found == nil
-            if let found { Opener.openDashboard(found) }
+            if let found {
+                self.interaction.heard(.answered(HelperResponse(status: 200, ok: true)),
+                                       now: self.now)
+                Opener.openDashboard(found)
+            } else {
+                self.interaction.helperMissing(now: self.now)
+            }
             self.rebuild()
         }
     }

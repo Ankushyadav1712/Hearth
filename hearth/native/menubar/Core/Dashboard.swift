@@ -10,6 +10,7 @@ struct DashboardInfo: Equatable {
     let pid: Int
     let port: Int
     let token: String
+    let startedAt: Double?
 
     init?(_ json: JSON) {
         guard json["schema"].int == DashboardInfo.schema, let pid = json["pid"].int, pid > 0,
@@ -19,6 +20,13 @@ struct DashboardInfo: Equatable {
         self.pid = pid
         self.port = port
         self.token = token
+        startedAt = json["started_at"].number
+    }
+
+    /// Is this answer to a ping from the helper this file describes (not some other program
+    /// that has since taken its port)?
+    func answers(_ pong: HelperResponse) -> Bool {
+        pong.status == 200 && pong.ok && pong.pid == pid
     }
 
     static func read(_ url: URL) -> DashboardInfo? {
@@ -109,25 +117,30 @@ struct HelperResponse: Equatable {
     var error: String?
     var changed: Bool
     var result: String?
+    var pid: Int?
 
-    init(status: Int, ok: Bool, error: String? = nil, changed: Bool = false, result: String? = nil) {
+    init(status: Int, ok: Bool, error: String? = nil, changed: Bool = false, result: String? = nil,
+         pid: Int? = nil) {
         self.status = status
         self.ok = ok
         self.error = error
         self.changed = changed
         self.result = result
+        self.pid = pid
     }
 
+    /// Only the helper's own "ok": true is a success: any other page, even a 200, is not.
     init(status: Int, body: Data?) {
         let json = JSON(body.flatMap { try? JSONSerialization.jsonObject(with: $0) })
-        self.init(status: status, ok: (200..<300).contains(status) && json["ok"].bool != false,
+        self.init(status: status, ok: status == 200 && json["ok"].bool == true,
                   error: json["error"].string ?? json["detail"].string,
                   changed: status == 409 && json["changed"].bool == true,
-                  result: json["result"].string)
+                  result: json["result"].string, pid: json["pid"].int)
     }
 }
 
 enum HelperResult: Equatable {
     case answered(HelperResponse)
-    case helperDown                  // it didn't start, or didn't answer
+    case helperDown                  // not reached: nothing was sent
+    case noAnswer                    // sent, but no answer came: it may have been done
 }

@@ -63,9 +63,11 @@ func interaction(_ json: JSON, now: Double) -> Interaction {
             out.flows[id] = flow
         }
     }
-    out.runNow = activity(json["run_now"].string)
-    out.reload = activity(json["reload"].string)
-    out.helperDown = json["helper_down"].bool ?? false
+    out.setRunNow(activity(json["run_now"].string), now: json["run_now_at"].number ?? now)
+    out.setReload(activity(json["reload"].string), now: json["reload_at"].number ?? now)
+    if json["helper_down"].bool == true {
+        out.helperMissing(now: json["helper_down_at"].number ?? now)
+    }
     for notice in json["notices"].array {
         out.notices.append(Notice(text: notice["text"].string ?? "", at: notice["at"].number ?? 0))
     }
@@ -283,6 +285,7 @@ case "flow":
         case "seen": flow.seen(current: step["current"].string, now: now)
         case "answer":
             let result: HelperResult = step["down"].bool == true ? .helperDown
+                : step["lost"].bool == true ? .noAnswer
                 : .answered(HelperResponse(status: step["status"].int ?? 200,
                                            body: step["body"].string?.data(using: .utf8)))
             flow.finished(result)
@@ -305,6 +308,13 @@ case "flow":
             out["request"] = request.method + " " + url.absoluteString
         }
         return out
+    })
+case "pong":
+    // [{helper, status, body}]: would the app take this answer for its helper?
+    emit(JSON(readInput()).array.map { item -> Any in
+        guard let helper = DashboardInfo(item["helper"]) else { return false }
+        return helper.answers(HelperResponse(status: item["status"].int ?? 0,
+                                             body: item["body"].string?.data(using: .utf8)))
     })
 case "alive":
     let since = arguments.count > 3 ? Double(arguments[3]) : nil

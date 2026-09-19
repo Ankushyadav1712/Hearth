@@ -400,6 +400,7 @@ class Installed:
     agent: Path
     built: bool             # False: the installed app was already up to date
     seconds: float
+    helper_problem: str | None = None    # its helper's login item couldn't be loaded
 
 
 def install(force: bool = False, runner=None, home: Path | None = None,
@@ -427,15 +428,23 @@ def install(force: bool = False, runner=None, home: Path | None = None,
             shutil.rmtree(stage, ignore_errors=True)
         built = True
     log_path().parent.mkdir(parents=True, exist_ok=True)
-    # The helper first, so it's there when the app first asks for it.
+    # The helper first, so it's there when the app first asks for it. If launchd won't load
+    # it, the app is still set up (it shows everything; acting waits for the helper).
     helper = helper_agent_path(home)
     agents.write_plist(helper, build_helper_agent())
-    agents.load(helper, HELPER_LABEL, runner)
+    try:
+        agents.load(helper, HELPER_LABEL, runner)
+        helper_problem = None
+    except RuntimeError as e:
+        helper_problem = f"{HELPER_LABEL}: {e}"
     agent = agent_path(home)
     agents.write_plist(agent, build_agent())
-    agents.load(agent, LABEL, runner)
+    try:
+        agents.load(agent, LABEL, runner)
+    except RuntimeError as e:
+        raise RuntimeError(f"{LABEL}: {e}") from e
     status.refresh()
-    return Installed(bundle, agent, built, time.monotonic() - started)
+    return Installed(bundle, agent, built, time.monotonic() - started, helper_problem)
 
 
 def uninstall(runner=None, home: Path | None = None) -> bool:

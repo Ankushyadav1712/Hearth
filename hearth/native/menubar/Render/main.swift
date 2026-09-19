@@ -50,9 +50,11 @@ func interaction(_ json: JSON, now: Double) -> Interaction {
             out.flows[id] = flow
         }
     }
-    out.runNow = activity(json["run_now"].string)
-    out.reload = activity(json["reload"].string)
-    out.helperDown = json["helper_down"].bool ?? false
+    out.setRunNow(activity(json["run_now"].string), now: json["run_now_at"].number ?? now)
+    out.setReload(activity(json["reload"].string), now: json["reload_at"].number ?? now)
+    if json["helper_down"].bool == true {
+        out.helperMissing(now: json["helper_down_at"].number ?? now)
+    }
     for text in json["notices"].array.compactMap(\.string) { out.note(text, now: now) }
     return out
 }

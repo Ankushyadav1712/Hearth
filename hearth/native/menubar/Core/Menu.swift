@@ -66,13 +66,14 @@ struct MenuState: Equatable {
     static let helperDown = Warning(
         id: "helper-down", level: "warn",
         text: "Hearth's helper didn't start, so the menu can't run anything right now.",
-        fix: "Look at its log, or use `hearth cards` in a terminal.")
+        fix: "If it's switched off in System Settings → General → Login Items & Extensions, "
+            + "switch it on, or run `hearth app install`. Its log may say more.")
 
     static func build(_ load: StatusLoad, live: LiveFacts, paths: Paths, clock: Clock,
-                      interaction: Interaction = Interaction()) -> MenuState {
+                      interaction given: Interaction = Interaction()) -> MenuState {
         let now = live.now
-        let notices = interaction.notices.filter { now - $0.at < Interaction.noticeFor }
-            .map(\.text)
+        let interaction = given.current(now: now)
+        let notices = interaction.notices.map(\.text)
         guard case .loaded(var doc) = load else {
             var warnings = Health.statusProblem(load).map { [$0] } ?? []
             if interaction.helperDown { warnings.append(helperDown) }
