@@ -2,14 +2,25 @@
 
 It binds to 127.0.0.1 only and is protected by a token minted at startup: without it, any web
 page you happen to be visiting could talk to the dashboard through your browser. The token
-arrives once in the URL, is stored in a strict same-site cookie, and every API call must also
-send it as a header, so a cross-site request cannot use the cookie on its own.
+arrives once in the URL and is then kept in a strict same-site, http-only cookie (one per port,
+so two dashboards never overwrite each other's); the page's own requests carry that cookie, and
+programs such as the menu-bar app send the token as a header instead. A cross-site page has
+neither.
+
+`hearth serve --background` is the menu bar's helper: the same app on a random local port, its
+address and token in ~/.hearth/menubar/dashboard.json (readable by you only, removed when it
+stops), no browser, and it exits after a while of nothing to do. launchd starts it for the
+menu bar, as the Python that already has your permissions: the menu-bar app itself has none.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import socket
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -19,13 +30,43 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from .. import actions, cards, config, mcp_server, pipeline, runlock, sources
+from .. import (__version__, actions, cards, config, mcp_server, pipeline, runlock, scheduler,
+               sources, status)
 from ..llm import OllamaClient
 from ..store import Store
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "hearth_token"
 TOKEN_HEADER = "x-hearth-token"
+ORIGINS = ("dashboard", "menubar")
+RELOAD_REFUSED = ("macOS wouldn't switch the nightly run back on. It may be switched off in "
+                  "System Settings → General → Login Items & Extensions; or run "
+                  "`hearth schedule install`.")
+
+
+class Activity:
+    """When the app was last used and whether it is busy: the background helper exits after a
+    while of nothing, never in the middle of a request (a card being run) or a run."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.last = clock()
+
+    def begin(self) -> None:
+        with self._lock:
+            self.in_flight += 1
+            self.last = self.clock()
+
+    def end(self) -> None:
+        with self._lock:
+            self.in_flight -= 1
+            self.last = self.clock()
+
+    def idle_for(self, running: bool) -> float:
+        with self._lock:
+            return 0.0 if self.in_flight or running else self.clock() - self.last
 
 
 @dataclass
@@ -45,15 +86,29 @@ class RunState:
 
 
 def create_app(cfg: config.Config | None = None, token: str | None = None,
-               model_factory=None) -> FastAPI:
+               model_factory=None, *, cookie: str = COOKIE, events=None,
+               activity: Activity | None = None) -> FastAPI:
+    """`events(operation, card_id, result)` hears what was done, for a log: codes and ids only,
+    never card text."""
     cfg = cfg or config.load()
     token = token or secrets.token_urlsafe(24)
     model_factory = model_factory or (lambda: OllamaClient(cfg.local))
     state = RunState()
     lock = threading.Lock()
+    event = events or (lambda operation, card_id, result: None)
 
     app = FastAPI(title="Hearth", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.token = token
+    app.state.run_state = state
+    app.state.activity = activity = activity or Activity()
+
+    @app.middleware("http")
+    async def track(request: Request, call_next):
+        activity.begin()
+        try:
+            return await call_next(request)
+        finally:
+            activity.end()
 
     def store() -> Store:
         # One connection per request; the store is thread-safe but short-lived is simpler.
@@ -61,7 +116,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             yield s
 
     def require_token(request: Request, x_hearth_token: str = Header(default="")) -> None:
-        supplied = x_hearth_token or request.cookies.get(COOKIE, "")
+        supplied = x_hearth_token or request.cookies.get(cookie, "")
         if not secrets.compare_digest(supplied, token):
             raise HTTPException(status_code=401, detail="bad or missing token")
 
@@ -71,9 +126,13 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     def index(response: Response, t: str = Query(default="")):
         if secrets.compare_digest(t, token):
             response = RedirectResponse("/", status_code=303)
-            response.set_cookie(COOKIE, token, httponly=True, samesite="strict", max_age=86400)
+            response.set_cookie(cookie, token, httponly=True, samesite="strict", max_age=86400)
             return response
         return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/ping")
+    def api_ping(_=api):
+        return {"ok": True, "version": __version__, "pid": os.getpid()}
 
     @app.get("/api/state")
     def api_state(_=api, s: Store = Depends(store)):
@@ -124,21 +183,30 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             # Only what the user was shown may run: the page sends the card's confirm digest.
             return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
                                 status_code=400)
+        what = "dry-run" if dry_run else "fire"
         try:
-            return {"ok": True, "result": cards.fire(s, card_id, runner, expect=expect or None,
-                                                     at=at)}
+            result = cards.fire(s, card_id, runner, expect=expect or None, at=at)
         except cards.Changed as e:
+            event(what, card_id, "changed")
             return JSONResponse({"ok": False, "error": str(e), "changed": True},
                                 status_code=409)
-        except (actions.ActionError, cards.NotFireable) as e:
+        except cards.NotFireable as e:
+            event(what, card_id, "refused")
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        except actions.ActionError as e:
+            event(what, card_id, "failed")
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        event(what, card_id, "done")
+        return {"ok": True, "result": result}
 
     @app.post("/api/cards/{card_id}/dismiss")
     def api_dismiss(card_id: int, _=api, s: Store = Depends(store)):
         try:
             cards.dismiss(s, card_id)
         except cards.NotFireable as e:
+            event("dismiss", card_id, "refused")
             return JSONResponse({"ok": False, "error": str(e)}, status_code=404)
+        event("dismiss", card_id, "done")
         return {"ok": True}
 
     @app.patch("/api/cards/{card_id}")
@@ -199,24 +267,44 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
         return rows
 
     @app.post("/api/run")
-    def api_run(steps: str = "ingest,kb,cards", _=api):
+    def api_run(steps: str = "ingest,kb,cards", origin: str = "dashboard", _=api):
         wanted = [s.strip() for s in steps.split(",") if s.strip()]
+        if origin not in ORIGINS or not set(wanted) <= set(pipeline.FULL_STEPS):
+            return JSONResponse({"ok": False, "error": "unknown origin or step"},
+                                status_code=400)
         busy = runlock.holder()
         if busy is not None or not lock.acquire(blocking=False):
+            event("run", None, "busy")
             return JSONResponse({"ok": False, "error": runlock.describe(busy) if busy
                                  else "a run is already in progress"}, status_code=409)
         state.running, state.error, state.lines, state.step = True, "", [], "starting"
         state.summary = ""
-        threading.Thread(target=_run, args=(wanted,), daemon=True).start()
+        event("run", None, "started")
+        threading.Thread(target=_run, args=(wanted, origin), daemon=True).start()
         return {"ok": True}
 
-    def _run(wanted: list[str]) -> None:
+    @app.post("/api/schedule/reload")
+    def api_reload(_=api):
+        """Switch the nightly job back on from its existing plist (never rewritten)."""
+        try:
+            outcome = scheduler.reload()
+        except Exception:  # noqa: BLE001 - launchd said no, or couldn't be asked
+            event("reload", None, "refused")
+            return JSONResponse({"ok": False, "error": RELOAD_REFUSED}, status_code=502)
+        event("reload", None, outcome)
+        if outcome == "missing":
+            return JSONResponse({"ok": False, "error": "There is no nightly job to switch "
+                                 "on: run `hearth schedule install`."}, status_code=404)
+        status.refresh(cfg)
+        return {"ok": True, "result": outcome}
+
+    def _run(wanted: list[str], origin: str = "dashboard") -> None:
         summary: list[str] = []
         try:
             model = model_factory()
             with Store() as s:
                 outcome = pipeline.full_run(
-                    cfg, s, model, origin="dashboard", steps=wanted,
+                    cfg, s, model, origin=origin, steps=wanted,
                     precheck=getattr(model, "problem", None),
                     step=lambda name: setattr(state, "step", name),
                     ingest_progress=lambda msg, item, out: state.note(
@@ -251,6 +339,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             state.step = ""
             state.finished_at = time.time()
             lock.release()
+            event("run", None, "finished")
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
@@ -265,10 +354,92 @@ def serve(cfg: config.Config | None = None, host: str = "127.0.0.1", port: int =
 
     cfg = cfg or config.load()
     token = secrets.token_urlsafe(24)
-    app = create_app(cfg, token)
+    app = create_app(cfg, token, cookie=f"{COOKIE}_{port}")
     url = f"http://{host}:{port}/?t={token}"
     print(f"Dashboard: {url}\n(Only this Mac can reach it. Ctrl-C to stop.)", flush=True)
     if open_browser:
         subprocess.run(["/usr/bin/open", url], check=False)
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
     return url
+
+
+# --- the menu bar's helper -------------------------------------------------------------------
+
+HELPER_SCHEMA = 1
+
+
+def helper_path() -> Path:
+    return status.status_dir() / "dashboard.json"
+
+
+def _write_helper(info: dict) -> None:
+    folder = status.status_dir()
+    config.ensure_private_dir(config.data_dir())
+    config.ensure_private_dir(folder)
+    fd, tmp = tempfile.mkstemp(prefix=".dashboard.", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(info, f)
+        os.chmod(tmp, config.FILE_MODE)
+        os.replace(tmp, helper_path())
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _remove_helper(pid: int) -> None:
+    """Remove dashboard.json if it is still this helper's (a newer one may have replaced it)."""
+    path = helper_path()
+    try:
+        if json.loads(path.read_text()).get("pid") == pid:
+            path.unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _log_event(operation: str, card_id: int | None, result: str) -> None:
+    """One line in dashboard.log (launchd sends stdout there): what, which card, the outcome.
+    Never card text."""
+    card = f" card={card_id}" if card_id is not None else ""
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {operation}{card} {result}", flush=True)
+
+
+def serve_background(cfg: config.Config | None = None, idle_minutes: float = 10.0) -> None:
+    """The menu bar's helper: serve on a random 127.0.0.1 port until nothing has happened for
+    `idle_minutes` (never during a request or a run), then stop and remove dashboard.json."""
+    import uvicorn
+
+    cfg = cfg or config.load()
+    token = secrets.token_urlsafe(24)              # 32 characters of A-Z a-z 0-9 - _
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(64)
+        port = sock.getsockname()[1]
+        app = create_app(cfg, token, cookie=f"{COOKIE}_{port}", events=_log_event)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False,
+                                               lifespan="off"))
+        pid = os.getpid()
+        _write_helper({"schema": HELPER_SCHEMA, "pid": pid, "port": port, "token": token,
+                       "started_at": time.time(), "version": __version__})
+        _log_event("start", None, f"port={port}")
+        status.refresh(cfg)
+        stop = threading.Event()
+        idle = max(0.0, idle_minutes) * 60
+        activity, run_state = app.state.activity, app.state.run_state
+
+        def watch() -> None:
+            while not stop.wait(min(5.0, max(0.05, idle / 4))):
+                if activity.idle_for(run_state.running) >= idle:
+                    server.should_exit = True
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+        try:
+            server.run(sockets=[sock])
+        finally:
+            stop.set()
+            _remove_helper(pid)
+            _log_event("stop", None, "idle" if server.should_exit else "ended")
+    finally:
+        sock.close()
+        sys.stdout.flush()

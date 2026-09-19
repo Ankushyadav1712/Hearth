@@ -13,6 +13,9 @@ import Foundation
 //   harness running < cases     Liveness.running for each {active, now, published}
 //   harness next    < cases     the next run for each {hour, minute, now}: {ts, day, time}
 //   harness alive PID [SINCE]   whether that process could be a run that started at SINCE
+//   harness helper FILE...      what reading each file as dashboard.json gives
+//   harness requests < case     every request the menu can send the helper, as URLs
+//   harness flow    < steps     one card's Run… flow, step by step
 //
 // Times are formatted in the process's time zone (TZ), like Python's time.localtime.
 
@@ -40,6 +43,47 @@ func live(_ json: JSON) -> LiveFacts {
               appHash: json["app_hash"].string)
 }
 
+/// The menu's own state for a test case (as Render/main.swift reads it).
+func interaction(_ json: JSON, now: Double) -> Interaction {
+    var out = Interaction()
+    func activity(_ name: String?) -> Activity {
+        switch name {
+        case "working": return .working
+        case "done": return .done("Done.")
+        case "failed": return .failed("It didn't work.")
+        default: return .idle
+        }
+    }
+    if let flows = json["flows"].raw as? [String: String] {
+        for (key, name) in flows {
+            guard let id = Int(key) else { continue }
+            var flow = CardFlow()
+            if name == "confirming" { flow.phase = .confirming(digest: "", since: now) }
+            if name == "working" { flow.phase = .working }
+            out.flows[id] = flow
+        }
+    }
+    out.runNow = activity(json["run_now"].string)
+    out.reload = activity(json["reload"].string)
+    out.helperDown = json["helper_down"].bool ?? false
+    for notice in json["notices"].array {
+        out.notices.append(Notice(text: notice["text"].string ?? "", at: notice["at"].number ?? 0))
+    }
+    return out
+}
+
+func phaseName(_ phase: CardFlow.Phase) -> String {
+    switch phase {
+    case .idle: return "idle"
+    case .confirming: return "confirming"
+    case .working: return "working"
+    case .done: return "done"
+    case .failed: return "failed"
+    case .changed: return "changed"
+    case .expired: return "expired"
+    }
+}
+
 func menuJSON(_ state: MenuState) -> [String: Any] {
     let notes: String
     switch state.notes {
@@ -57,6 +101,9 @@ func menuJSON(_ state: MenuState) -> [String: Any] {
              "consequence": card.consequence] as [String: Any]
         },
         "more": state.more, "notes": notes, "log": state.logAvailable,
+        "flows": Dictionary(uniqueKeysWithValues: state.flows.map { (String($0.key), phaseName($0.value)) }),
+        "can_run_now": state.canRunNow, "can_reload": state.canReload,
+        "notices": state.notices,
     ]
 }
 
@@ -164,8 +211,10 @@ case "menu":
         let load: StatusLoad = item["status"].isObject
             ? StatusLoad.parse(try! JSONSerialization.data(withJSONObject: item["status"].raw!))
             : .missing
-        return menuJSON(MenuState.build(load, live: live(item["live"]), paths: paths,
-                                        clock: clock))
+        let facts = live(item["live"])
+        return menuJSON(MenuState.build(load, live: facts, paths: paths, clock: clock,
+                                        interaction: interaction(item["interaction"],
+                                                                 now: facts.now)))
     })
 case "load":
     emit(arguments.dropFirst(2).map { path -> String in
@@ -197,6 +246,65 @@ case "next":
 case "protected":
     emit(JSON(readInput()).array.map { item -> Any in
         MenuState.insideProtected(item["path"].string ?? "", home: item["home"].string ?? "")
+    })
+case "helper":
+    emit(arguments.dropFirst(2).map { path -> Any in
+        guard let found = DashboardInfo.read(URL(fileURLWithPath: path)) else { return NSNull() }
+        return ["pid": found.pid, "port": found.port, "token": found.token] as [String: Any]
+    })
+case "requests":
+    // {helper: {...dashboard.json...}, card, digest, at}: every request the menu can send.
+    let input = JSON(readInput())
+    guard let found = DashboardInfo(input["helper"]) else {
+        emit(NSNull())
+        break
+    }
+    let card = input["card"].int ?? 0
+    let fire = HelperRequest.fire(card: card, digest: input["digest"].string ?? "",
+                                  at: input["at"].number ?? 0)
+    let all: [HelperRequest?] = [.ping, fire, .dismiss(card: card), .runNow, .reloadNightly]
+    emit(all.map { request -> Any in
+        guard let request, let url = found.url(request) else { return NSNull() }
+        return ["method": request.method, "url": url.absoluteString,
+                "timeout": request.timeout] as [String: Any]
+    } + [nullable(found.page?.absoluteString)])
+case "flow":
+    // A list of steps on one card's flow; after each: the phase, and the request if one is sent.
+    var flow = CardFlow()
+    emit(JSON(readInput()).array.map { step -> Any in
+        let now = step["now"].number ?? 0
+        var request: HelperRequest?
+        switch step["op"].string ?? "" {
+        case "ask": flow.ask(digest: step["digest"].string ?? "", now: now)
+        case "cancel": flow.cancel()
+        case "confirm":
+            request = flow.confirm(card: step["card"].int ?? 1, current: step["current"].string,
+                                   now: now)
+        case "seen": flow.seen(current: step["current"].string, now: now)
+        case "answer":
+            let result: HelperResult = step["down"].bool == true ? .helperDown
+                : .answered(HelperResponse(status: step["status"].int ?? 200,
+                                           body: step["body"].string?.data(using: .utf8)))
+            flow.finished(result)
+        default: break
+        }
+        let phase: String
+        switch flow.phase {
+        case .idle: phase = "idle"
+        case .confirming: phase = "confirming"
+        case .working: phase = "working"
+        case .done(let what): phase = "done: " + what
+        case .failed(let why): phase = "failed: " + why
+        case .changed: phase = "changed"
+        case .expired: phase = "expired"
+        }
+        var out: [String: Any] = ["phase": phase]
+        if let request, let helper = DashboardInfo(JSON(["schema": 1, "pid": 1, "port": 8765,
+                                                         "token": String(repeating: "a", count: 32)])),
+           let url = helper.url(request) {
+            out["request"] = request.method + " " + url.absoluteString
+        }
+        return out
     })
 case "alive":
     let since = arguments.count > 3 ? Double(arguments[3]) : nil

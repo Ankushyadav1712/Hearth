@@ -25,6 +25,8 @@ struct Paths {
     var statusFile: URL { statusDir.appendingPathComponent("status.json") }
     var logsDir: URL { dataDir.appendingPathComponent("logs", isDirectory: true) }
     var nightlyLog: URL { logsDir.appendingPathComponent("nightly.log") }
+    var helperLog: URL { logsDir.appendingPathComponent("dashboard.log") }
+    var helperFile: URL { statusDir.appendingPathComponent("dashboard.json") }
     var appDir: URL { dataDir.appendingPathComponent("app", isDirectory: true) }
     var instanceLock: URL { appDir.appendingPathComponent("menubar.lock") }
     var nightlyPlist: URL {
@@ -35,4 +37,5 @@ struct Paths {
 /// The launchd jobs the app may ask about. Constants: never built from input.
 enum Labels {
     static let nightly = "ai.hearth.nightly"
+    static let helper = "ai.hearth.dashboard"
 }

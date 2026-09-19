@@ -12,7 +12,49 @@ import SwiftUI
 final class NoActions: MenuActions {
     func openNotes() {}
     func showLog() {}
+    func showHelperLog() {}
     func quit() {}
+    func askToRun(_ id: Int) {}
+    func cancelRun(_ id: Int) {}
+    func confirmRun(_ id: Int) {}
+    func dismiss(_ id: Int) {}
+    func runNow() {}
+    func reloadNightly() {}
+    func openDashboard() {}
+}
+
+/// The menu's own state for a render case: {"flows": {"12": "confirming"...}, "run_now":
+/// "working", "reload": "failed", "helper_down": true, "notices": ["..."]}.
+func interaction(_ json: JSON, now: Double) -> Interaction {
+    var out = Interaction()
+    func activity(_ name: String?) -> Activity {
+        switch name {
+        case "working": return .working
+        case "done": return .done("Done.")
+        case "failed": return .failed("It didn't work.")
+        default: return .idle
+        }
+    }
+    if let flows = json["flows"].raw as? [String: String] {
+        for (key, name) in flows {
+            guard let id = Int(key) else { continue }
+            var flow = CardFlow()
+            switch name {
+            case "confirming": flow.phase = .confirming(digest: "", since: now)
+            case "working": flow.phase = .working
+            case "changed": flow.phase = .changed
+            case "expired": flow.phase = .expired
+            case "failed": flow.phase = .failed("Reminders said no.")
+            default: break
+            }
+            out.flows[id] = flow
+        }
+    }
+    out.runNow = activity(json["run_now"].string)
+    out.reload = activity(json["reload"].string)
+    out.helperDown = json["helper_down"].bool ?? false
+    for text in json["notices"].array.compactMap(\.string) { out.note(text, now: now) }
+    return out
 }
 
 @MainActor
@@ -49,7 +91,8 @@ MainActor.assumeIsolated {
         let load: StatusLoad = item["status"].isObject
             ? StatusLoad.parse(try! JSONSerialization.data(withJSONObject: item["status"].raw!))
             : .missing
-        let state = MenuState.build(load, live: live, paths: paths, clock: clock)
+        let state = MenuState.build(load, live: live, paths: paths, clock: clock,
+                                    interaction: interaction(item["interaction"], now: live.now))
         let panel = OpenDetails(state: state)
         for (suffix, image) in [("", png(panel)), ("-icon", png(MenuIcon(state: state).padding(4)))] {
             guard let image else { continue }

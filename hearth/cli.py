@@ -432,8 +432,13 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from .web.app import serve
+    from .web.app import serve, serve_background
 
+    if args.background:
+        # The menu bar's helper, started by launchd (ai.hearth.dashboard): no browser, no
+        # terminal, gone after a while of nothing to do.
+        serve_background(config.load(), idle_minutes=args.idle_minutes)
+        return 0
     try:
         serve(config.load(), port=args.port, open_browser=not args.no_open)
     except KeyboardInterrupt:
@@ -680,6 +685,8 @@ def cmd_app(args: argparse.Namespace) -> int:
         problems.append("it isn't set to start at login")
     elif state["loaded"] is False:
         problems.append("its login item isn't loaded")
+    if not state["helper"] or state["helper_loaded"] is False:
+        problems.append("its helper (which runs cards for it) isn't set up")
     for problem in problems:
         print(f"  ! {problem}")
     if problems:
@@ -894,6 +901,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("serve", help="open the local dashboard in your browser")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-open", action="store_true", help="don't open a browser window")
+    s.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--idle-minutes", type=float, default=10.0, help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("run", help="one full pass: read, triage, knowledge base, cards")

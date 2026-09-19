@@ -256,20 +256,38 @@ do), never item summaries, note text or logs.
 .venv/bin/hearth app install     # build the menu-bar app on this Mac and start it at login
 .venv/bin/hearth app             # is it installed, up to date, starting at login?
 .venv/bin/hearth app open        # start it again after you quit it
-.venv/bin/hearth app uninstall   # remove it (the nightly job stays)
+.venv/bin/hearth app uninstall   # remove it and its helper (the nightly job stays)
 ```
 
 A flame in the menu bar: with a number when cards are waiting, an hourglass during a run, a
 warning triangle when something needs attention. Click it for the last run, the warnings above
-with their fixes, and the waiting cards with every detail of what each would do. For now it
-only shows things: run or dismiss cards in the dashboard or with `hearth cards`.
+with their fixes, and the waiting cards with every detail of what each would do.
 
-The app holds no macOS permissions and asks for none. It never runs Python or anything that
-touches your data: it reads Hearth's status file and asks launchd whether the nightly job is
-loaded, and that's all. `hearth app install` compiles it here from the Swift source in
-`hearth/native/menubar` with Apple's Command Line Tools (nothing is downloaded), signs it
-locally, and keeps it in `~/.hearth/app`, so no admin password is needed. Run it again after
-updating Hearth: it rebuilds only when the app changed, and the menu says when that's due.
+From the menu you can also act, with the same rules as everywhere else:
+- **Run a card:** open its Details, press Run…, then press the button that names what will
+  happen ("Create reminder"). Esc cancels; Return never runs anything. It runs only if the card
+  is still exactly what you were shown, and only within two minutes of that second click.
+  Everything stays a draft: nothing is sent.
+- **Dismiss** a card, **Run now** (a full run, even on battery, as the dashboard does), open the
+  **Dashboard** without a terminal, and, when the nightly job has been unloaded, **Turn the
+  nightly run back on** (it reloads the job you installed; it never rewrites it).
+
+What runs where: the app itself holds no macOS permissions and never runs Python. It reads
+Hearth's status file, asks launchd whether the nightly job is loaded, and asks Hearth's helper
+to do anything that acts. The helper is `hearth serve --background`, started by launchd when
+the menu needs it (login item `ai.hearth.dashboard`) as the same Python as the nightly job, so
+it uses the permissions you already gave that one; it listens only on this Mac, on a random
+port with its own token, and stops after ten idle minutes. The first time a card creates a
+reminder, an event or a Mail draft, macOS asks once whether that Python may control Reminders,
+Calendar or Mail (and again after a Python upgrade). Its log, `~/.hearth/logs/dashboard.log`,
+holds what was done and how it went, never card text.
+
+`hearth app install` compiles the app here from the Swift source in `hearth/native/menubar`
+with Apple's Command Line Tools (nothing is downloaded), signs it locally, and keeps it in
+`~/.hearth/app`, so no admin password is needed. Run it again after updating Hearth: it
+rebuilds only when the app changed, and the menu says when that's due. `hearth app uninstall`
+(or `hearth wipe`) removes the app, its helper and both login items; the permissions you gave
+Python stay where you gave them (System Settings → Privacy & Security).
 
 ### Start over
 

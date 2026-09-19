@@ -3,7 +3,8 @@ import SwiftUI
 
 /// Hearth in the menu bar. Holds no macOS permission and never runs Python: it reads
 /// ~/.hearth/menubar/status.json, which Hearth rewrites at every step of every run and after
-/// every card change, and asks launchd whether the nightly job is loaded.
+/// every card change, and asks launchd whether the nightly job is loaded. What it does (run or
+/// dismiss a card, run now, switch the nightly job back on) it asks Hearth's helper to do.
 @main
 struct HearthMenuApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
@@ -38,13 +39,16 @@ final class AppModel: ObservableObject, MenuActions {
 
     private let paths = Paths()
     private let clock = Clock(timeZone: .autoupdatingCurrent)
+    private let helper: DashboardClient
     private var load: StatusLoad = .missing
     private var live: LiveFacts
+    private var interaction = Interaction()
     private var watcher: FolderWatcher?
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
 
     init() {
+        helper = DashboardClient(paths: paths)
         live = LiveFacts(now: Date().timeIntervalSince1970,
                          appHash: Bundle.main.object(forInfoDictionaryKey: "HearthSourceHash")
                              as? String)
@@ -102,9 +106,25 @@ final class AppModel: ObservableObject, MenuActions {
         } else {
             live.activeAlive = nil
         }
-        let next = MenuState.build(load, live: live, paths: paths, clock: clock)
+        for id in interaction.flows.keys {
+            interaction.flows[id]?.seen(current: digest(of: id), now: live.now)
+        }
+        let next = MenuState.build(load, live: live, paths: paths, clock: clock,
+                                   interaction: interaction)
         if next != state { state = next }
     }
+
+    /// The card's digest as status.json shows it now (nil: it isn't waiting any more).
+    private func digest(of id: Int) -> String? {
+        guard case .loaded(let doc) = load else { return nil }
+        return doc.cards.first { $0.id == id }?.confirm
+    }
+
+    private func title(of id: Int) -> String {
+        state.cards.first { $0.id == id }?.title ?? "Card \(id)"
+    }
+
+    private var now: Double { Date().timeIntervalSince1970 }
 
     // --- the buttons ----------------------------------------------------------------------
 
@@ -114,5 +134,97 @@ final class AppModel: ObservableObject, MenuActions {
 
     func showLog() { Opener.openLog(paths.nightlyLog) }
 
+    func showHelperLog() { Opener.openLog(paths.helperLog) }
+
     func quit() { NSApp.terminate(nil) }
+
+    /// Run… : ask once more, for exactly the card as shown.
+    func askToRun(_ id: Int) {
+        guard let shown = state.cards.first(where: { $0.id == id }) else { return }
+        interaction.flows[id, default: CardFlow()].ask(digest: shown.confirm, now: now)
+        rebuild()
+    }
+
+    func cancelRun(_ id: Int) {
+        interaction.flows[id]?.cancel()
+        rebuild()
+    }
+
+    /// The second click: the helper runs the card only if it is still exactly what was shown.
+    func confirmRun(_ id: Int) {
+        let name = title(of: id)
+        guard let request = interaction.flows[id]?.confirm(card: id, current: digest(of: id),
+                                                           now: now) else {
+            rebuild()
+            return
+        }
+        rebuild()
+        helper.send(request) { [weak self] result in
+            guard let self else { return }
+            self.interaction.helperDown = result == .helperDown
+            self.interaction.flows[id]?.finished(result)
+            switch self.interaction.flows[id]?.phase {
+            case .done(let what)?:
+                self.interaction.note("\(name): \(what)", now: self.now)
+                self.interaction.flows[id] = nil
+            case .failed(let why)? where result != .helperDown:
+                self.interaction.note("\(name) didn't run: \(why)", now: self.now)
+                self.interaction.flows[id] = nil
+            default:
+                break
+            }
+            self.reload()
+        }
+    }
+
+    func dismiss(_ id: Int) {
+        guard !interaction.dismissing.contains(id) else { return }
+        let name = title(of: id)
+        interaction.dismissing.insert(id)
+        interaction.flows[id] = nil
+        rebuild()
+        helper.send(.dismiss(card: id)) { [weak self] result in
+            guard let self else { return }
+            self.interaction.dismissing.remove(id)
+            self.interaction.helperDown = result == .helperDown
+            if case .failed(let why) = Activity.from(result, done: "") {
+                self.interaction.note("\(name) wasn't dismissed: \(why)", now: self.now)
+            }
+            self.reload()
+        }
+    }
+
+    func runNow() {
+        guard state.canRunNow else { return }
+        interaction.runNow = .working
+        rebuild()
+        helper.send(.runNow) { [weak self] result in
+            guard let self else { return }
+            self.interaction.helperDown = result == .helperDown
+            self.interaction.runNow = Activity.from(result, done: "Started.")
+            self.reload()
+        }
+    }
+
+    func reloadNightly() {
+        guard state.canReload else { return }
+        interaction.reload = .working
+        rebuild()
+        helper.send(.reloadNightly) { [weak self] result in
+            guard let self else { return }
+            self.interaction.helperDown = result == .helperDown
+            self.interaction.reload = Activity.from(result, done: "The nightly run is on again.")
+            self.checkJob()
+            self.reload()
+        }
+    }
+
+    func openDashboard() {
+        helper.dashboard { [weak self] found in
+            guard let self else { return }
+            self.interaction.helperDown = found == nil
+            if let found { Opener.openDashboard(found) }
+            self.rebuild()
+        }
+    }
 }

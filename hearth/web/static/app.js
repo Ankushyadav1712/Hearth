@@ -1,13 +1,9 @@
 "use strict";
 
-// The token arrives once in the URL, is stored in a strict same-site cookie by the server, and
-// is echoed back as a header so a cross-site page cannot use the cookie on its own.
-const token = new URLSearchParams(location.search).get("t") || readCookie("hearth_token");
-
-function readCookie(name) {
-  const hit = document.cookie.split("; ").find((c) => c.startsWith(name + "="));
-  return hit ? decodeURIComponent(hit.slice(name.length + 1)) : "";
-}
+// The token arrives once in the URL; the server then keeps it in a strict same-site, http-only
+// cookie that this page's requests carry (the page can't read it). The header is sent only
+// while the token is still in the address bar.
+const token = new URLSearchParams(location.search).get("t") || "";
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
