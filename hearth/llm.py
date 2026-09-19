@@ -47,6 +47,21 @@ class OllamaClient:
         # System Settings must never sit in between (httpx doesn't exempt localhost from it).
         self.http = http or httpx.Client(trust_env=False)
 
+    def problem(self) -> str | None:
+        """Why the model can't be used right now (Ollama not reachable, model not pulled), or
+        None. A quick check before a run, so a run with no model says so at once."""
+        try:
+            r = self.http.get(f"{self.cfg.url.rstrip('/')}/api/tags", timeout=3.0)
+            r.raise_for_status()
+            names = {str(m.get("name", "")).casefold() for m in r.json().get("models", [])}
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError, TypeError):
+            return f"Ollama unreachable at {self.cfg.url}"
+        names |= {n.removesuffix(":latest") for n in names}
+        wanted = self.cfg.model.casefold()
+        if not names & {wanted, wanted.removesuffix(":latest")}:
+            return f"{self.cfg.model} is not pulled; run `ollama pull {self.cfg.model}`"
+        return None
+
     def chat_json(self, system: str, user: str, schema: dict, max_tokens: int = 512) -> str:
         """One structured-output chat turn. Returns the raw JSON text the model produced."""
         body = {

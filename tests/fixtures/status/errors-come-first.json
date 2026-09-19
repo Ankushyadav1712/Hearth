@@ -1,0 +1,48 @@
+{
+ "expect": [
+  "job-not-loaded",
+  "overdue"
+ ],
+ "live": {
+  "job_loaded": false,
+  "log_mtime": null,
+  "now": 1790000000.0,
+  "woke_at": null
+ },
+ "name": "errors-come-first",
+ "snapshot": {
+  "attention": [],
+  "run": {
+   "active": null,
+   "interrupted": 0,
+   "last": {
+    "finished_at": 1789996400.0,
+    "origin": "nightly",
+    "problems": {},
+    "reason": null,
+    "started_at": 1789996300.0,
+    "status": "ok",
+    "summary": []
+   },
+   "last_nightly": {
+    "finished_at": 1789996400.0,
+    "origin": "nightly",
+    "problems": {},
+    "reason": null,
+    "started_at": 1789996300.0,
+    "status": "ok",
+    "summary": []
+   },
+   "last_success_at": 1789892000.0,
+   "nightly_base_at": 1789996300.0
+  },
+  "schedule": {
+   "hour": 3,
+   "installed": true,
+   "minute": 0,
+   "plist_mtime": 1789136000.0,
+   "require_ac_power": true
+  },
+  "schema": 1
+ }
+}

@@ -17,7 +17,7 @@ from typing import Any, Iterator
 
 from . import config
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS items (
@@ -113,8 +113,17 @@ CREATE TABLE IF NOT EXISTS topic_aliases (
 );
 """
 
+SCHEMA_V4 = """
+-- Who started a run (nightly, manual, dashboard, menubar; '' = before this column) and the
+-- process doing it, so a run whose process died shows as interrupted, not running forever.
+ALTER TABLE runs ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+ALTER TABLE runs ADD COLUMN pid INTEGER;
+-- When a card was claimed for firing (status 'approved'), so one stuck mid-fire can be seen.
+ALTER TABLE cards ADD COLUMN claimed_at REAL;
+"""
+
 # MIGRATIONS[n] upgrades a database from version n-1 to n.
-MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3}
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4}
 
 
 # When an item became "news": its own date, but never later than when Hearth read it. Upcoming
@@ -437,10 +446,57 @@ class Store:
 
     # --- runs -----------------------------------------------------------------------------
 
-    def start_run(self) -> int:
+    def start_run(self, origin: str = "", pid: int | None = None) -> int:
         with self.tx():
-            cur = self.conn.execute("INSERT INTO runs (started_at) VALUES (?)", (time.time(),))
+            cur = self.conn.execute("INSERT INTO runs (started_at, origin, pid) VALUES (?, ?, ?)",
+                                    (time.time(), origin, pid))
         return cur.lastrowid
+
+    def record_run(self, origin: str, status: str, counters: dict) -> int:
+        """A run that finished before it began (skipped on battery, or another run busy)."""
+        now = time.time()
+        with self.tx():
+            cur = self.conn.execute(
+                "INSERT INTO runs (started_at, finished_at, status, counters, origin, pid) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (now, now, status, json.dumps(counters), origin, os.getpid()))
+        return cur.lastrowid
+
+    def mark_interrupted(self, alive=None) -> int:
+        """Runs still recorded as running whose process is gone (a crash, a kill, a logout)
+        become 'interrupted'. `alive(pid)` is injectable for tests."""
+        alive = alive or _pid_alive
+        rows = self.conn.execute("SELECT id, pid FROM runs WHERE status='running'").fetchall()
+        dead = [r["id"] for r in rows if not (r["pid"] and alive(r["pid"]))]
+        with self.tx():
+            self.conn.executemany(
+                "UPDATE runs SET status='interrupted', finished_at=COALESCE(finished_at, ?) "
+                "WHERE id=?", [(time.time(), i) for i in dead])
+        return len(dead)
+
+    def last_run(self, *, origin: str | None = None, finished_only: bool = True,
+                 statuses: tuple[str, ...] | None = None) -> dict | None:
+        sql, args = "SELECT * FROM runs WHERE 1=1", []
+        if origin is not None:
+            sql += " AND origin=?"
+            args.append(origin)
+        if finished_only:
+            sql += " AND finished_at IS NOT NULL"
+        if statuses:
+            sql += f" AND status IN ({','.join('?' * len(statuses))})"
+            args += list(statuses)
+        row = self.conn.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+        return dict(row) if row else None
+
+    def running_runs(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM runs WHERE status='running' ORDER BY id")]
+
+    def counts(self) -> dict[str, int]:
+        one = lambda sql: self.conn.execute(sql).fetchone()[0]  # noqa: E731
+        return {"cards": one("SELECT COUNT(*) FROM cards WHERE status='pending'"),
+                "kept": one("SELECT COUNT(*) FROM items WHERE verdict='keep'"),
+                "notes": one("SELECT COUNT(*) FROM kb_notes WHERE deleted=0")}
 
     def finish_run(self, run_id: int, status: str, counters: dict) -> None:
         with self.tx():
@@ -448,6 +504,18 @@ class Store:
                 "UPDATE runs SET finished_at=?, status=?, counters=? WHERE id=?",
                 (time.time(), status, json.dumps(counters), run_id),
             )
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True                  # alive, just not ours
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
 
 
 def _item(row: sqlite3.Row) -> dict:

@@ -199,6 +199,42 @@ def check_power() -> Check:
     return Check("Power", OK, f"on {source} (nightly runs require AC by default)")
 
 
+def check_nightly(cfg: config.Config, store=None, live: dict | None = None,
+                  now: float | None = None) -> Check:
+    """Is the nightly run happening? Read-only: the job's state and the recorded runs."""
+    import time
+
+    from . import scheduler, status
+    from .store import Store
+
+    live = live if live is not None else scheduler.status()
+    if not live["installed"]:
+        return Check("Nightly run", WARN, "not scheduled", "Run `hearth schedule install`.")
+    if not live["loaded"]:
+        return Check("Nightly run", FAIL, "installed but not loaded, so it won't run",
+                     "Run `hearth schedule install`.")
+    now = time.time() if now is None else now
+
+    def last(s):
+        return s.last_run(statuses=status.SUCCESS), s.last_run(origin="nightly")
+
+    if store is not None:
+        success, nightly = last(store)
+    else:
+        with Store() as own:
+            success, nightly = last(own)
+    when = (success or {}).get("finished_at")
+    if when is None or now - when > status.OVERDUE:
+        why = status._run_view(nightly) or {}
+        reason = why.get("reason") or why.get("status")
+        detail = ("loaded, but no successful run yet" if when is None else
+                  f"loaded, but the last successful run was {status._ago(now - when)} ago")
+        return Check("Nightly run", WARN, detail + (f" (last nightly attempt: {reason})"
+                                                    if reason else ""),
+                     "See `hearth status`; `hearth run` runs one now.")
+    return Check("Nightly run", OK, f"loaded; last successful run {status._ago(now - when)} ago")
+
+
 def check_kb_dir(cfg: config.Config) -> Check:
     kb = cfg.kb_dir
     if kb.exists():
@@ -217,5 +253,6 @@ def run_all() -> list[Check]:
     checks += check_ollama(cfg)
     if (ocr_check := check_text_recognition(cfg)) is not None:
         checks.append(ocr_check)
-    checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_kb_dir(cfg)]
+    checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_nightly(cfg),
+               check_kb_dir(cfg)]
     return checks

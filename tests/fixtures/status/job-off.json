@@ -1,0 +1,47 @@
+{
+ "expect": [
+  "job-off"
+ ],
+ "live": {
+  "job_loaded": null,
+  "log_mtime": null,
+  "now": 1790000000.0,
+  "woke_at": null
+ },
+ "name": "job-off",
+ "snapshot": {
+  "attention": [],
+  "run": {
+   "active": null,
+   "interrupted": 0,
+   "last": {
+    "finished_at": 1789996400.0,
+    "origin": "nightly",
+    "problems": {},
+    "reason": null,
+    "started_at": 1789996300.0,
+    "status": "ok",
+    "summary": []
+   },
+   "last_nightly": {
+    "finished_at": 1789996400.0,
+    "origin": "nightly",
+    "problems": {},
+    "reason": null,
+    "started_at": 1789996300.0,
+    "status": "ok",
+    "summary": []
+   },
+   "last_success_at": 1789996400.0,
+   "nightly_base_at": 1789996300.0
+  },
+  "schedule": {
+   "hour": 3,
+   "installed": false,
+   "minute": 0,
+   "plist_mtime": null,
+   "require_ac_power": true
+  },
+  "schema": 1
+ }
+}

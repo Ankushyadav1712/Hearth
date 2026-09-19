@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 
@@ -144,15 +145,23 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             # Never print titles of dropped items: they may be the sensitive part.
             print(f"  {marks[outcome.verdict]} ({outcome.verdict})", flush=True)
 
+    from . import runlock, status
+
     print(f"Triaging locally with {cfg.local.model}. The first item can take a couple of "
           "minutes while the model loads.\n")
     with Store() as store:
         try:
-            result = pipeline.ingest(cfg, store, model, only=args.source or None,
-                                     limit=args.limit, progress=progress)
+            with runlock.hold("manual"):
+                result = pipeline.ingest(cfg, store, model, only=args.source or None,
+                                         limit=args.limit, progress=progress)
+        except runlock.RunBusy as busy:
+            print(f"Not now: {busy}. Try again when it's done.", file=sys.stderr)
+            return 1
         except KeyboardInterrupt:
             print("\nStopped. Progress so far is saved.")
             return 130
+        finally:
+            status.refresh(cfg, store)
     c = result.counters
     print(f"\nKept {c['keep']}, junk {c['junk']}, sensitive {c['sensitive']}, "
           f"unchanged {c['unchanged']}.")
@@ -422,55 +431,119 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     """One full pass: read new data, triage it, update the knowledge base, prepare cards."""
-    from . import cards, kb, pipeline, scheduler
-    from .llm import CloudError, EgressRefused, LocalLLMError, OllamaClient
+    from . import pipeline, scheduler, status
+    from .llm import OllamaClient
 
     cfg = config.load()
     started = time.strftime("%Y-%m-%d %H:%M")
     say = (lambda *a: None) if args.quiet else print
+    origin = args.origin or ("nightly" if args.scheduled else "manual")
 
     if args.scheduled and cfg.schedule.require_ac_power:
         power = scheduler.power_state()
         if not power.on_ac:
             say(f"{started}  skipped: {power.detail} (set require_ac_power = false to run anyway)")
+            with Store() as store:
+                # Recorded, so "the nightly job isn't starting" and "it keeps finding the Mac
+                # on battery" look different.
+                store.record_run(origin, "skipped", {"reason": power.detail})
+                status.refresh(cfg, store)
             return 0
 
     model = OllamaClient(cfg.local)
     say(f"{started}  starting ({cfg.local.model})")
+    steps = [name for name, skip in (("ingest", args.skip_ingest), ("kb", args.skip_kb),
+                                     ("cards", args.skip_cards)) if not skip]
     with Store() as store:
-        try:
-            if not args.skip_ingest:
-                result = pipeline.ingest(cfg, store, model,
-                                         progress=lambda msg, item, out: None)
-                for line in pipeline.summarize(result, cfg):
-                    say(f"  {line}")
-                for name, err in result.errors.items():
-                    print(f"  {name}: {err}", file=sys.stderr)
-                if result.model_down:
-                    # Without the local model nothing downstream can work; don't pretend.
-                    print("  stopped: the local model is unavailable", file=sys.stderr)
-                    return 1
-            if not args.skip_kb:
-                built = kb.build(cfg, store, model)
-                say(f"  knowledge base: {len(built.written)} note(s) written")
-            nothing_new = not args.skip_ingest and not result.counters["processed"]
-            if not args.skip_cards and nothing_new:
-                say("  cards: skipped (nothing new to look at)")
-            elif not args.skip_cards:
-                made = cards.make(cfg, store, model)
-                say(f"  cards: {len(made.created)} new, {made.duplicates} already suggested")
-                for reason in made.dropped:
-                    say(f"    dropped: {reason}")
-        except (LocalLLMError, EgressRefused, CloudError) as e:
-            print(f"  stopped: {e}", file=sys.stderr)
-            return 1
+        outcome = pipeline.full_run(cfg, store, model, origin=origin, steps=steps,
+                                    precheck=getattr(model, "problem", None))
+        for line in outcome.lines:
+            if line.startswith("stopped:"):
+                print(f"  {line}", file=sys.stderr)
+            else:
+                say(f"  {line}")
+        for reason in outcome.dropped:
+            say(f"    dropped: {reason}")
+        if outcome.ingest is not None:
+            for name, err in outcome.ingest.errors.items():
+                print(f"  {name}: {err}", file=sys.stderr)
+        if outcome.exit_code or outcome.status == "skipped":
+            return outcome.exit_code
         pending = len(store.list_cards("pending"))
     say(f"  done. {pending} card(s) waiting — see them with `hearth cards` or `hearth serve`.")
     return 0
 
 
+def cmd_status(args: argparse.Namespace) -> int:
+    """Is Hearth running? The last runs, the nightly job and what needs attention."""
+    from . import scheduler, status
+
+    cfg = config.load()
+    with Store() as store:
+        snap = status.snapshot(cfg, store)
+        status.write(snap)
+    live = scheduler.status()
+    job_loaded = live["loaded"] if live["installed"] else None
+    log = scheduler.log_path()
+    log_mtime = log.stat().st_mtime if log.exists() else None
+    now = time.time()
+    warnings = status.assess(snap, job_loaded, now, None, log_mtime)
+    failing = any(w["level"] == "error" for w in warnings)
+    if args.json:
+        print(json.dumps({**snap, "attention": warnings, "live": {"job_loaded": job_loaded}},
+                         indent=1, sort_keys=True))
+        return 1 if failing else 0
+
+    def when(ts):
+        if not ts:
+            return "never"
+        day = time.strftime("%Y-%m-%d", time.localtime(ts))
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        return time.strftime("Today %H:%M" if day == today else "%a %d %b %H:%M",
+                             time.localtime(ts))
+
+    run = snap["run"]
+    origins = {"nightly": "nightly job", "manual": "hearth run", "dashboard": "dashboard",
+               "menubar": "menu bar", "ingest": "hearth ingest"}
+    if run["active"]:
+        active = run["active"]
+        print(f"Running now: {origins.get(active['origin'], 'a run')}, "
+              f"since {when(active['since'])} "
+              f"({active['step'] or 'working'})")
+    last = run["last"]
+    if last:
+        print(f"Last run: {when(last['finished_at'] or last['started_at'])} · "
+              + (f"{origins.get(last['origin'], last['origin'])} · " if last["origin"] else "")
+              + f"{last['status']}" + (f" ({last['reason']})" if last["reason"] else ""))
+        for line in last["summary"]:
+            print(f"  {line}")
+    else:
+        print("Last run: none yet")
+    print(f"Last successful run: {when(run['last_success_at'])}")
+    sched = snap["schedule"]
+    if sched["installed"]:
+        state = {True: "loaded", False: "NOT loaded", None: "?"}[job_loaded]
+        at = (f"{sched['hour']:02d}:{sched['minute'] or 0:02d}"
+              if isinstance(sched["hour"], int) else "?")
+        print(f"Nightly run: {at}, {state}"
+              + (" (on AC power only)" if sched["require_ac_power"] else ""))
+    else:
+        print("Nightly run: not scheduled")
+    counts = snap["counts"]
+    print(f"Waiting cards: {counts['cards']} · kept items: {counts['kept']} · "
+          f"notes: {counts['notes']}")
+    if warnings:
+        print()
+        for w in warnings:
+            mark = {"error": "✗", "warn": "!", "info": "·"}.get(w["level"], "!")
+            print(f" {mark} {w['text']}" + (f"\n   → {w['fix']}" if w.get("fix") else ""))
+    else:
+        print("\nAll good.")
+    return 1 if failing else 0
+
+
 def cmd_schedule(args: argparse.Namespace) -> int:
-    from . import scheduler
+    from . import scheduler, status
 
     cfg = config.load()
     if args.action == "install":
@@ -479,6 +552,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         except RuntimeError as e:
             print(f"Could not schedule the nightly run: {e}", file=sys.stderr)
             return 1
+        status.refresh(cfg)
         print(f"Scheduled every day at {cfg.schedule.hour:02d}:{cfg.schedule.minute:02d} "
               f"as your own user (no root).")
         print(f"  agent: {path}")
@@ -498,6 +572,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
     if args.action == "uninstall":
         removed = scheduler.uninstall()
+        status.refresh(cfg)
         print("Nightly run removed." if removed else "Nothing was scheduled.")
         return 0
 
@@ -722,7 +797,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--skip-kb", action="store_true")
     s.add_argument("--skip-cards", action="store_true")
     s.add_argument("-q", "--quiet", action="store_true")
+    s.add_argument("--origin", choices=["nightly", "manual", "dashboard", "menubar"],
+                   help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("status", help="is Hearth running? last runs, nightly job, warnings")
+    s.add_argument("--json", action="store_true", help="the full status document")
+    s.set_defaults(func=cmd_status)
 
     s = sub.add_parser("schedule", help="run Hearth every night (as you, no root)")
     s.add_argument("action", nargs="?", default="status",

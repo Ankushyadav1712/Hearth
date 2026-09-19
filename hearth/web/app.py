@@ -19,8 +19,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from .. import actions, cards, config, kb, mcp_server, pipeline, sources
-from ..llm import CloudError, EgressRefused, LocalLLMError, OllamaClient
+from .. import actions, cards, config, mcp_server, pipeline, runlock, sources
+from ..llm import OllamaClient
 from ..store import Store
 
 STATIC = Path(__file__).parent / "static"
@@ -171,9 +171,10 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     @app.post("/api/run")
     def api_run(steps: str = "ingest,kb,cards", _=api):
         wanted = [s.strip() for s in steps.split(",") if s.strip()]
-        if not lock.acquire(blocking=False):
-            return JSONResponse({"ok": False, "error": "a run is already in progress"},
-                                status_code=409)
+        busy = runlock.holder()
+        if busy is not None or not lock.acquire(blocking=False):
+            return JSONResponse({"ok": False, "error": runlock.describe(busy) if busy
+                                 else "a run is already in progress"}, status_code=409)
         state.running, state.error, state.lines, state.step = True, "", [], "starting"
         state.summary = ""
         threading.Thread(target=_run, args=(wanted,), daemon=True).start()
@@ -181,44 +182,36 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
 
     def _run(wanted: list[str]) -> None:
         summary: list[str] = []
-        nothing_new = False
         try:
             model = model_factory()
             with Store() as s:
-                if "ingest" in wanted:
-                    state.step = "reading and triaging"
-                    result = pipeline.ingest(
-                        cfg, s, model,
-                        progress=lambda msg, item, out: state.note(
-                            msg if item is None else
-                            (f"kept: {out.title}" if out.verdict == "keep" else f"({out.verdict})")))
-                    summary = pipeline.summarize(result, cfg)
-                    for line in summary:
-                        state.note(line)
-                    if result.model_down:
-                        state.error = "the local model is unavailable"
-                        state.note("stopped: " + state.error)
-                        return
-                    nothing_new = not result.counters["processed"]
-                if "kb" in wanted:
-                    state.step = "updating the knowledge base"
-                    built = kb.build(cfg, s, model, progress=state.note)
-                    state.note(f"{len(built.written)} note(s) written")
-                if "cards" in wanted:
-                    if nothing_new:
-                        # Asking again about unchanged items only produces duplicates.
-                        summary.append("No new cards (nothing new to look at).")
-                    else:
-                        state.step = "looking for things worth doing"
-                        made = cards.make(cfg, s, model)
-                        summary.append(f"{len(made.created)} new card(s)." if made.created
-                                       else "No new cards this time.")
-                        for reason in made.dropped:
-                            state.note(f"dropped: {reason}")
-                    state.note(summary[-1])
-        except (LocalLLMError, EgressRefused, CloudError) as e:
-            state.error = str(e)
-            state.note(f"stopped: {e}")
+                outcome = pipeline.full_run(
+                    cfg, s, model, origin="dashboard", steps=wanted,
+                    precheck=getattr(model, "problem", None),
+                    step=lambda name: setattr(state, "step", name),
+                    ingest_progress=lambda msg, item, out: state.note(
+                        msg if item is None else
+                        (f"kept: {out.title}" if out.verdict == "keep" else f"({out.verdict})")),
+                    kb_progress=state.note, wait=0)
+            if outcome.ingest is not None:
+                summary = pipeline.summarize(outcome.ingest, cfg)
+                for line in summary:
+                    state.note(line)
+            if outcome.notes_written is not None:
+                state.note(f"{outcome.notes_written} note(s) written")
+            if outcome.nothing_new:
+                # Asking again about unchanged items only produces duplicates.
+                summary.append("No new cards (nothing new to look at).")
+                state.note(summary[-1])
+            elif outcome.cards_new is not None:
+                summary.append(f"{outcome.cards_new} new card(s)." if outcome.cards_new
+                               else "No new cards this time.")
+                for reason in outcome.dropped:
+                    state.note(f"dropped: {reason}")
+                state.note(summary[-1])
+            if outcome.error:
+                state.error = outcome.error
+                state.note(f"stopped: {outcome.error}")
         except Exception as e:  # pragma: no cover - unexpected, still shown in the UI
             state.error = f"{type(e).__name__}: {e}"
             state.note(state.error)
