@@ -132,10 +132,10 @@ def _parse(output: bytes, count: int) -> dict[int, OcrResult]:
 class OcrEngine:
     source = SOURCE             # the Swift program; tests point this at their own copy
 
-    def __init__(self, cache_dir: Path | None = None, runner=subprocess.run,
+    def __init__(self, cache_dir: Path | None = None, runner=None,
                  timeout: float = 120.0):
         self.cache_dir = cache_dir
-        self.runner = runner
+        self.runner = runner or subprocess.run      # looked up now, so tests can swap it
         self.timeout = timeout
         self._binary: Path | None = None
         self._problem: str | None = None

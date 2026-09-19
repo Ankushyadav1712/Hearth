@@ -64,12 +64,15 @@ class Power:
     detail: str
 
 
-def power_state(runner=subprocess.run) -> Power:
+# Runners default to None and are looked up when called (not `runner=subprocess.run`, which is
+# fixed at import): a test that swaps subprocess.run must be able to stop every real launchctl.
+
+def power_state(runner=None) -> Power:
     """Whether the Mac is on mains power. Unknown counts as 'yes' so a desktop still runs."""
     if sys.platform != "darwin":
         return Power(True, "not macOS")
     try:
-        out = runner(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True,
+        out = (runner or subprocess.run)(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True,
                      timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return Power(True, "power state unknown")
@@ -78,15 +81,16 @@ def power_state(runner=subprocess.run) -> Power:
     return Power(False, "on battery")
 
 
-def _launchctl(args: list[str], runner=subprocess.run) -> subprocess.CompletedProcess:
-    return runner(["/bin/launchctl", *args], capture_output=True, text=True, timeout=20)
+def _launchctl(args: list[str], runner=None) -> subprocess.CompletedProcess:
+    return (runner or subprocess.run)(["/bin/launchctl", *args], capture_output=True, text=True,
+                                      timeout=20)
 
 
 def domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-def install(cfg: config.Config, runner=subprocess.run, home: Path | None = None) -> Path:
+def install(cfg: config.Config, runner=None, home: Path | None = None) -> Path:
     path = plist_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     log_path().parent.mkdir(parents=True, exist_ok=True)
@@ -100,7 +104,7 @@ def install(cfg: config.Config, runner=subprocess.run, home: Path | None = None)
     return path
 
 
-def uninstall(runner=subprocess.run, home: Path | None = None) -> bool:
+def uninstall(runner=None, home: Path | None = None) -> bool:
     path = plist_path(home)
     _launchctl(["bootout", f"{domain()}/{LABEL}"], runner)
     if path.exists():
@@ -113,7 +117,7 @@ def installed(home: Path | None = None) -> bool:
     return plist_path(home).exists()
 
 
-def status(runner=subprocess.run, home: Path | None = None) -> dict:
+def status(runner=None, home: Path | None = None) -> dict:
     path = plist_path(home)
     if not path.exists():
         return {"installed": False, "loaded": False, "path": str(path)}

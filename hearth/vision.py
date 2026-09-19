@@ -73,12 +73,12 @@ _DROP = {0xE1, 0xED, 0xFE}          # APP1 (EXIF, XMP), APP13 (IPTC), comments
 
 class VisionDescriber:
     def __init__(self, cfg: config.LocalLLM, http: httpx.Client | None = None,
-                 runner=subprocess.run, max_side: int = 768):
+                 runner=None, max_side: int = 768):
         self.cfg = cfg
         # trust_env=False: a proxy set in the environment or System Settings must never see
         # the images (httpx doesn't exempt localhost from the macOS proxy settings).
         self.http = http or httpx.Client(trust_env=False)
-        self.runner = runner
+        self.runner = runner or subprocess.run      # looked up now, so tests can swap it
         self.max_side = max_side
         self.last_error: str | None = None   # short reason the last describe() gave None
         self._unusable: str | None = None    # set once the model turned out to be missing
