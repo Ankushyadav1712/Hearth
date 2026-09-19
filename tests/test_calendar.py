@@ -48,7 +48,8 @@ def now():
 SCHEMA = """
     CREATE TABLE Store (ROWID INTEGER PRIMARY KEY, name TEXT, type INTEGER, disabled INTEGER);
     CREATE TABLE Calendar (ROWID INTEGER PRIMARY KEY, title TEXT, type INTEGER, flags INTEGER,
-        UUID TEXT, store_id INTEGER, self_identity_email TEXT, owner_identity_email TEXT);
+        UUID TEXT, store_id INTEGER, self_identity_email TEXT, owner_identity_email TEXT,
+        subcal_url TEXT);
     CREATE TABLE CalendarItem (ROWID INTEGER PRIMARY KEY, summary TEXT, location_id INTEGER,
         description TEXT, start_date REAL, start_tz TEXT, end_date REAL, end_tz TEXT,
         all_day INTEGER, calendar_id INTEGER, orig_item_id INTEGER, orig_date REAL,
@@ -82,14 +83,14 @@ def make_calendar(path: Path, events=(), *, cache=(), people=(), identities=(), 
     conn.executescript(SCHEMA)
     for s in [{"id": 1}, {"id": 2, "disabled": 1}] if stores is None else stores:
         conn.execute("INSERT INTO Store (ROWID, name, type, disabled) VALUES (?,?,?,?)",
-                     (s["id"], "Account", 2, s.get("disabled", 0)))
+                     (s["id"], "Account", s.get("type", 2), s.get("disabled", 0)))
     default = [{"id": 1, "title": "Work"}, {"id": 2, "title": "Old", "store": 2}]
     for c in default if calendars is None else calendars:
         conn.execute(
             "INSERT INTO Calendar (ROWID, title, type, flags, UUID, store_id, "
-            "self_identity_email) VALUES (?,?,?,?,?,?,?)",
+            "self_identity_email, subcal_url) VALUES (?,?,?,?,?,?,?,?)",
             (c["id"], c.get("title"), None, 0, f"cal-{c['id']}", c.get("store", 1),
-             c.get("self_email", "mailto:me@example.com")))
+             c.get("self_email", "mailto:me@example.com"), c.get("subcal_url")))
     for e in events:
         conn.execute(
             "INSERT INTO CalendarItem (ROWID, summary, location_id, description, start_date, "
@@ -140,8 +141,9 @@ def occurrence(event_id, start, minutes=60, **kw) -> dict:
     return {"event": event_id, "date": apple(start), "end": apple(start + minutes * 60), **kw}
 
 
-def read(db, now, days=30, days_ahead=60):
-    cfg = config.SourceConfig(days=days, days_ahead=days_ahead)
+def read(db, now, days=30, days_ahead=60, include_subscribed=False):
+    cfg = config.SourceConfig(days=days, days_ahead=days_ahead,
+                              include_subscribed=include_subscribed)
     return calendar.CalendarSource(cfg, path=db, now=now).read(None).items
 
 
@@ -463,6 +465,43 @@ def test_skips_hidden_cancelled_tasks_empty_disabled_and_placeholders(tmp_path, 
     assert items["uid-8"].text.endswith("Notes: Call the plumber")
     assert items["uid-10"].meta["calendar"] == ""
     assert "Calendar:" not in items["uid-10"].text
+
+
+def test_subscribed_calendars_are_skipped_unless_asked_for(tmp_path, now):
+    """Holidays and sports fixtures come from calendars someone else publishes: skipped by
+    default. Both markers count: a subscription URL (a subscription kept in iCloud) and the
+    account that holds subscriptions (one kept on the Mac)."""
+    at = now + DAY
+    db = make_calendar(
+        tmp_path / "c.db",
+        [timed(1, at, summary="Dentist"), timed(2, at, summary="Diwali", calendar=2),
+         timed(3, at, summary="Match day", calendar=3), timed(4, at, summary="Standup",
+                                                               calendar=99)],
+        stores=[{"id": 1}, {"id": 2, "type": calendar.SUBSCRIBED_STORE}],
+        calendars=[{"id": 1, "title": "Home"},
+                   {"id": 2, "title": "Holidays in India", "store": 2,
+                    "subcal_url": "webcal://example.com/holidays.ics"},
+                   {"id": 3, "title": "Fixtures", "subcal_url": "https://example.com/f.ics"}])
+    assert {i.title for i in read(db, now)} == {"Dentist", "Standup"}
+    assert {i.title for i in read(db, now, include_subscribed=True)} == \
+        {"Dentist", "Diwali", "Match day", "Standup"}
+
+
+def test_subscription_markers_are_optional_columns(tmp_path, now):
+    """A database without subcal_url or Store.type (older macOS) still reads everything."""
+    db = make_calendar(tmp_path / "c.db", [timed(1, now + DAY, summary="Dentist")])
+    conn = sqlite3.connect(db)
+    conn.executescript("ALTER TABLE Calendar DROP COLUMN subcal_url;"
+                       "ALTER TABLE Store DROP COLUMN type;")
+    conn.commit()
+    conn.close()
+    assert [i.title for i in read(db, now)] == ["Dentist"]
+
+
+def test_subscribed_setting_defaults_to_off_and_is_in_the_default_config():
+    assert config.SourceConfig().include_subscribed is False
+    assert "include_subscribed = false" in config.DEFAULT_CONFIG
+    assert config.Config().source("calendar").include_subscribed is False
 
 
 # --- people ---------------------------------------------------------------------------------

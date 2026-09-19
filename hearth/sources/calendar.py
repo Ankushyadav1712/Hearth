@@ -35,6 +35,7 @@ TABLES = ("CalendarItem", "Calendar", "Store", "Location", "Participant", "Ident
           "Recurrence", "OccurrenceCache")
 REQUIRED = {"summary", "start_date", "end_date"}
 EVENT = 2                  # CalendarItem.entity_type; 3 is a to-do (task)
+SUBSCRIBED_STORE = 4       # Store.type of the account that holds subscribed calendars
 CANCELLED = 3              # CalendarItem.status
 ORGANIZER = 8              # Participant.entity_type; 7 is an attendee
 FLOATING = "_float"        # the time zone of floating (all-day) events
@@ -181,6 +182,7 @@ class CalendarSource(Source):
         self.path = path or config.home_dir() / DB
         self.days = max(0, cfg.days)
         self.days_ahead = max(0, cfg.days_ahead)
+        self.include_subscribed = cfg.include_subscribed
         self._now = now
 
     def status(self) -> str:
@@ -191,7 +193,7 @@ class CalendarSource(Source):
         lo, hi = now - self.days * DAY, now + self.days_ahead * DAY
         with open_copy(self.path) as conn:
             try:
-                items = _Reader(conn, lo, hi).items(self.name, now)
+                items = _Reader(conn, lo, hi, self.include_subscribed).items(self.name, now)
             except sqlite3.DatabaseError as e:
                 raise SourceUnavailable("unsupported Calendar database",
                                         type(e).__name__) from e
@@ -203,9 +205,11 @@ class CalendarSource(Source):
 class _Reader:
     """One read of one database copy. Every table and column beyond REQUIRED is optional."""
 
-    def __init__(self, conn: sqlite3.Connection, lo: float, hi: float):
+    def __init__(self, conn: sqlite3.Connection, lo: float, hi: float,
+                 include_subscribed: bool = False):
         self.conn = conn
         self.lo, self.hi = lo, hi
+        self.include_subscribed = include_subscribed
         self.cols = {t: columns(conn, t) for t in TABLES}
         item = self.cols["CalendarItem"]
         if not item:
@@ -242,9 +246,18 @@ class _Reader:
             joins.append("LEFT JOIN Calendar c ON c.ROWID = i.calendar_id")
             calendar = self._col("Calendar", "c", "title")
             self_email = self._col("Calendar", "c", "self_identity_email")
-            if "store_id" in cal and "disabled" in store:
+            if "store_id" in cal and store & {"disabled", "type"}:
                 joins.append("LEFT JOIN Store s ON s.ROWID = c.store_id")
-                where.append("COALESCE(s.disabled, 0) = 0")      # an account turned off
+                if "disabled" in store:
+                    where.append("COALESCE(s.disabled, 0) = 0")  # an account turned off
+            if not self.include_subscribed:
+                # Subscribed calendars (holidays, sports fixtures, school terms) are published
+                # by someone else and rarely say anything about the user's own plans. They have
+                # a subscription URL, or live in the account that holds subscriptions.
+                if "subcal_url" in cal:
+                    where.append("COALESCE(c.subcal_url, '') = ''")
+                if "store_id" in cal and "type" in store:
+                    where.append(f"COALESCE(s.type, -1) != {SUBSCRIBED_STORE}")
         if "location_id" in item and loc:
             joins.append("LEFT JOIN Location l ON l.ROWID = i.location_id")
             place = self._col("Location", "l", "title")
