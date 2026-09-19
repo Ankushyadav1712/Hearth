@@ -1,8 +1,11 @@
 """The test guard's rules, shared by the pytest process (tests/conftest.py) and every Python it
 starts (tests/guard/sitecustomize.py, found through PYTHONPATH).
 
-Refused: starting a program that changes the real Mac, however it's started, and any network
+Refused: starting a program that changes the real Mac in any of the usual ways (argv, a shell
+or wrapper command line, os.system, posix_spawn, exec, by name from a child), and any network
 use beyond a local test server (never the user's Ollama on :11434, never an internet host).
+It catches mistakes; it is not a sandbox against a test deliberately working around it (a name
+assembled at run time, perl or awk exec'ing an absolute path, a child Python started with -I).
 Each refusal raises PermissionError and is also appended to the file named by
 HEARTH_TEST_GUARD_LOG, so a test fails even when the error is swallowed or happens in a child.
 """

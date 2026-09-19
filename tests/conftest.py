@@ -4,8 +4,9 @@ An earlier test reached the real `launchctl` and unloaded the user's nightly job
 so the net here is wide (the rules are in tests/guard/hearth_test_guard.py):
 - every test gets its own HEARTH_HOME and HOME, so Path.home() and ~ point at a temp folder;
 - an audit hook, installed when pytest starts (so collection is covered), refuses to start a
-  program that changes the Mac however it's started, and any network use beyond a local test
-  server (never the user's Ollama on :11434, never an internet host or DNS lookup);
+  program that changes the Mac in any of the usual ways, and any network use beyond a local
+  test server (never the user's Ollama on :11434, never an internet host or DNS lookup). It
+  catches mistakes; it isn't a sandbox against a test deliberately working around it;
 - Pythons a test starts get the same hook (tests/guard/sitecustomize.py via PYTHONPATH), and
   any other program that runs `launchctl`, `open`, ... by name finds a stand-in first on PATH
   that only records the attempt;
