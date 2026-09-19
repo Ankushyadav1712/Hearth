@@ -193,13 +193,17 @@ class CalendarSource(Source):
         lo, hi = now - self.days * DAY, now + self.days_ahead * DAY
         with open_copy(self.path) as conn:
             try:
-                items = _Reader(conn, lo, hi, self.include_subscribed).items(self.name, now)
+                reader = _Reader(conn, lo, hi, self.include_subscribed)
+                items = reader.items(self.name, now)
+                gone = reader.gone_keys()
             except sqlite3.DatabaseError as e:
                 raise SourceUnavailable("unsupported Calendar database",
                                         type(e).__name__) from e
         if len(items) > MAX_EVENTS:
             items = sorted(items, key=lambda i: abs(i.ts - now))[:MAX_EVENTS]
-        return Batch(sorted(items, key=lambda i: (i.ts, i.key)), None)
+        present = {i.key for i in items}
+        return Batch(sorted(items, key=lambda i: (i.ts, i.key)), None,
+                     gone=sorted(k for k in gone if k not in present))
 
 
 class _Reader:
@@ -409,6 +413,36 @@ class _Reader:
             except (OverflowError, ValueError, OSError):
                 continue                     # one corrupt event must not hide the others
         return items
+
+    def gone_keys(self) -> set[str]:
+        """Keys of events Calendar itself says are gone, at any date: cancelled ones, and those
+        in subscribed calendars when those are skipped. (An event deleted outright leaves no
+        row to say so; it stays in Hearth until its date passes, which is safer than guessing
+        from what a read didn't return.)"""
+        item, cal, store = (self.cols[t] for t in ("CalendarItem", "Calendar", "Store"))
+        reasons, joins = [], []
+        if "status" in item:
+            reasons.append(f"COALESCE(i.status, 0) = {CANCELLED}")
+        if not self.include_subscribed and "calendar_id" in item and cal:
+            joins.append("LEFT JOIN Calendar c ON c.ROWID = i.calendar_id")
+            if "subcal_url" in cal:
+                reasons.append("COALESCE(c.subcal_url, '') != ''")
+            if "store_id" in cal and "type" in store:
+                joins.append("LEFT JOIN Store s ON s.ROWID = c.store_id")
+                reasons.append(f"COALESCE(s.type, -1) = {SUBSCRIBED_STORE}")
+        if not reasons:
+            return set()
+        uid = self._col("CalendarItem", "i", "unique_identifier")
+        top = "COALESCE(i.orig_item_id, 0) = 0" if "orig_item_id" in item else "1"
+        owners = self._uid_owners()
+        keys = set()
+        for row in self.conn.execute(
+                f"SELECT i.ROWID AS id, {uid} AS uid FROM CalendarItem i {' '.join(joins)} "
+                f"WHERE {top} AND ({' OR '.join(reasons)})"):
+            key = str(row["uid"] or "").strip() or str(row["id"])
+            owner = owners.get(str(row["uid"] or "").strip())
+            keys.add(f"{key}#{row['id']}" if owner is not None and owner != row["id"] else key)
+        return keys
 
     def _uid_owners(self) -> dict[str, int]:
         """For UIDs used by more than one top-level event, the lowest ROWID using it."""

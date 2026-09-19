@@ -84,7 +84,7 @@ days = 90
 enabled = false
 days = 30                       # past days to read
 days_ahead = 60                 # upcoming days to read
-include_subscribed = false      # calendars you subscribed to (holidays, sports): true reads them
+include_subscribed = false      # calendars subscribed to in Calendar (e.g. holidays): true reads them
 
 [sources.reminders]
 enabled = false

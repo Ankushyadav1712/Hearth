@@ -73,6 +73,10 @@ class Batch:
     items: list[Item]
     cursor: str | None        # store this and pass it back next run
     notes: list[str] = field(default_factory=list)   # for the run summary: counts, never content
+    # Keys the source positively knows are gone (a cancelled event, one in a calendar the user
+    # now skips): Hearth forgets them. Never "whatever this read didn't return": a read can come
+    # back short (an account resyncing, a cache being rebuilt) without anything being gone.
+    gone: list[str] = field(default_factory=list)
 
 
 class SourceUnavailable(RuntimeError):

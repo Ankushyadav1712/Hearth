@@ -504,6 +504,88 @@ def test_subscribed_setting_defaults_to_off_and_is_in_the_default_config():
     assert config.Config().source("calendar").include_subscribed is False
 
 
+HOLIDAYS = [{"id": 1, "title": "Home"},
+            {"id": 2, "title": "Holidays", "store": 1, "subcal_url": "webcal://example.com/h.ics"}]
+
+
+def gone(db, now, include_subscribed=False):
+    cfg = config.SourceConfig(days=30, days_ahead=60, include_subscribed=include_subscribed)
+    return calendar.CalendarSource(cfg, path=db, now=now).read(None).gone
+
+
+def test_gone_means_cancelled_or_in_a_skipped_calendar_at_any_date(tmp_path, now):
+    db = make_calendar(tmp_path / "c.db", [
+        timed(1, now + DAY, summary="Dentist"),
+        timed(2, now - 400 * DAY, summary="Cancelled long ago", status=3),
+        timed(3, now + DAY, summary="Cancelled soon", status=3),
+        timed(4, now - 400 * DAY, summary="Old holiday", calendar=2),
+        timed(5, now + DAY, summary="Holiday", calendar=2),
+        timed(6, now + 2 * DAY, summary="Moved one", orig=1, orig_date=now, status=3),
+    ], calendars=HOLIDAYS, stores=[{"id": 1}])
+    assert gone(db, now) == ["uid-2", "uid-3", "uid-4", "uid-5"]
+    assert gone(db, now, include_subscribed=True) == ["uid-2", "uid-3"]
+
+
+def test_a_uid_shared_with_a_live_event_is_not_gone(tmp_path, now):
+    db = make_calendar(tmp_path / "c.db", [
+        timed(1, now + DAY, summary="Planning", uid="same"),
+        timed(2, now + DAY, summary="Planning (holiday copy)", uid="same", calendar=2),
+    ], calendars=HOLIDAYS, stores=[{"id": 1}])
+    items = read(db, now)
+    assert [i.key for i in items] == ["same"]
+    assert gone(db, now) == ["same#2"]
+
+
+def run_calendar(store, db, now, include_subscribed=False, model=None):
+    from hearth import pipeline
+    from test_triage import FakeModel
+    src = calendar.CalendarSource(config.SourceConfig(days=30, days_ahead=60,
+                                                      include_subscribed=include_subscribed),
+                                  path=db, now=now)
+    return pipeline.ingest(config.load(), store, model or FakeModel(),
+                           source_map={"calendar": src})
+
+
+def test_an_empty_or_rebuilding_calendar_forgets_nothing(tmp_path, now):
+    """The reviewers' cases: a night with no events at all (an iCloud sign-out, a resync), and
+    one where the occurrence cache is being rebuilt, must not remove anything."""
+    from hearth.store import Store
+    from test_triage import FakeModel, keep
+    events = [timed(1, now - 28 * DAY, summary="Old"), timed(2, now + 5 * DAY, summary="Dentist"),
+              timed(3, now - 100 * DAY, summary="Standup", recurring=1)]
+    cache = [occurrence(3, now - d * DAY) for d in range(0, 30, 7)] + [occurrence(2, now + 5 * DAY)]
+    db = make_calendar(tmp_path / "c.db", events, cache=cache)
+    with Store() as store:
+        run_calendar(store, db, now, model=FakeModel(*[keep()] * 3))
+        assert len(store.kept_items()) == 3
+        db.unlink()
+        make_calendar(db, [])                                        # nothing there tonight
+        run_calendar(store, db, now + DAY)
+        db.unlink()
+        make_calendar(db, events)                                    # cache being rebuilt
+        run_calendar(store, db, now + 2 * DAY)
+        assert len(store.kept_items()) == 3
+
+
+def test_skipping_holidays_and_cancelling_remove_them_from_hearth(tmp_path, now):
+    from hearth.store import Store
+    from test_triage import FakeModel, keep
+    events = [timed(1, now + DAY, summary="Dentist"), timed(2, now + 2 * DAY, summary="Lunch"),
+              timed(3, now + DAY, summary="Diwali", calendar=2),
+              timed(4, now - 20 * DAY, summary="Last month's holiday", calendar=2)]
+    db = make_calendar(tmp_path / "c.db", events, calendars=HOLIDAYS, stores=[{"id": 1}])
+    with Store() as store:
+        run_calendar(store, db, now, include_subscribed=True, model=FakeModel(*[keep()] * 4))
+        assert len(store.kept_items()) == 4
+        db.unlink()
+        events[1]["status"] = 3                                      # Lunch cancelled
+        make_calendar(db, events, calendars=HOLIDAYS, stores=[{"id": 1}])
+        later = now + 60 * DAY                                       # the old holiday is history
+        result = run_calendar(store, db, later)
+        assert [i["source_key"] for i in store.kept_items()] == ["uid-1"]
+        assert result.counters["calendar.forgotten"] == 3
+
+
 # --- people ---------------------------------------------------------------------------------
 
 def test_people_fall_back_to_addresses_and_are_capped(tmp_path, now):
