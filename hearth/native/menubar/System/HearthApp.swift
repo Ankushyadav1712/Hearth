@@ -143,6 +143,10 @@ final class AppModel: ObservableObject, MenuActions {
         guard let shown = state.cards.first(where: { $0.id == id }) else { return }
         interaction.flows[id, default: CardFlow()].ask(digest: shown.confirm, now: now)
         rebuild()
+        // The confirm button comes alive after a moment (see CardFlow.settle): show it then.
+        DispatchQueue.main.asyncAfter(deadline: .now() + CardFlow.settle + 0.05) { [weak self] in
+            MainActor.assumeIsolated { self?.rebuild() }
+        }
     }
 
     func cancelRun(_ id: Int) {
@@ -163,16 +167,22 @@ final class AppModel: ObservableObject, MenuActions {
             guard let self else { return }
             self.interaction.heard(result, now: self.now)
             self.interaction.flows[id]?.finished(result)
-            switch self.interaction.flows[id]?.phase {
-            case .done(let what)?:
+            switch (result, self.interaction.flows[id]?.phase) {
+            case (.noAnswer, _):
+                // It may well have run: the card has probably left the list already, so this
+                // is said on its own line, not on the card.
+                self.interaction.note("\(name): no answer from Hearth's helper, so it may have "
+                                      + "run. Look for it before trying again.", now: self.now)
+                self.interaction.flows[id] = nil
+            case (_, .done(let what)?):
                 self.interaction.note("\(name): \(what)", now: self.now)
                 self.interaction.flows[id] = nil
-            case .failed(let why)? where result != .helperDown && result != .noAnswer:
+            case (.answered, .failed(let why)?):
                 // The helper said no, and marked the card failed: it has left the list.
                 self.interaction.note("\(name) didn't run: \(why)", now: self.now)
                 self.interaction.flows[id] = nil
             default:
-                break                       // still waiting: say it on the card itself
+                break                       // not sent, or changed: said on the card itself
             }
             self.reload()
         }
@@ -188,7 +198,10 @@ final class AppModel: ObservableObject, MenuActions {
             guard let self else { return }
             self.interaction.dismissing.remove(id)
             self.interaction.heard(result, now: self.now)
-            if case .failed(let why) = Activity.from(result, done: "") {
+            if result == .noAnswer {
+                self.interaction.note("\(name): no answer from Hearth's helper, so it may have "
+                                      + "been dismissed.", now: self.now)
+            } else if case .failed(let why) = Activity.from(result, done: "") {
                 self.interaction.note("\(name) wasn't dismissed: \(why)", now: self.now)
             }
             self.reload()

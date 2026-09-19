@@ -234,6 +234,7 @@ struct MenuView: View {
                 Button("Cancel") { actions.cancelRun(card.id) }
                     .keyboardShortcut(.cancelAction)
                 Button { actions.confirmRun(card.id) } label: { Text(verbatim: card.verb) }
+                    .disabled(!state.confirmReady.contains(card.id))   // live after a moment
             }
             .controlSize(.small)
             .padding(.top, 2)

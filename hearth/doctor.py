@@ -286,9 +286,13 @@ def check_menubar(runner=None, home: Path | None = None) -> Check:
     if not state["agent"] or state["loaded"] is False:
         return Check("Menu-bar app", WARN, "installed, but it won't start at login",
                      "Run `hearth app install`.")
-    if not state["helper"] or state["helper_loaded"] is False:
+    if not state["helper"]:
         return Check("Menu-bar app", WARN, "installed, but it can't run cards (its helper "
                      "isn't set up)", "Run `hearth app install`.")
+    if state["helper_loaded"] is False:
+        return Check("Menu-bar app", WARN, "installed, but it can't run cards (its helper "
+                     "isn't loaded)", "If it's switched off in System Settings → General → "
+                     "Login Items & Extensions, switch it on; then `hearth app install`.")
     return Check("Menu-bar app", OK, "installed and up to date")
 
 

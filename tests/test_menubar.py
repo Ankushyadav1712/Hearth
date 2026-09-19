@@ -2263,3 +2263,115 @@ def test_the_helper_cleans_up_when_launchd_stops_it(hearth_home, tmp_path):
             child.wait()
     assert not web.helper_path().exists()
     assert log.read_text().strip().splitlines()[-1].endswith("stop SIGTERM")
+
+
+# --- from the verification round (F4) -----------------------------------------------------------
+
+def test_the_dashboard_refuses_to_be_framed(hearth_home):
+    client = web_client(config.load())
+    for path in ("/", f"/?t={TOKEN32}", "/api/state", "/static/app.js"):
+        got = client.get(path, headers={"x-hearth-token": TOKEN32}, follow_redirects=False)
+        assert got.headers["x-frame-options"] == "DENY", path
+        assert got.headers["content-security-policy"] == "frame-ancestors 'none'", path
+
+
+def test_a_finished_run_and_a_page_in_use_keep_the_helper(hearth_home):
+    from hearth.web.app import Activity
+
+    now = [0.0]
+    activity = Activity(clock=lambda: now[0])
+    client = web_client(config.load(), activity=activity)
+    auth = {"x-hearth-token": TOKEN32}
+    assert client.post("/api/run?steps=kb", headers=auth).json()["ok"]
+    now[0] = 900.0                                     # a run longer than the idle time
+    deadline = time.time() + 20
+    while client.get("/api/state", headers=auth).json()["run"]["running"]:
+        assert time.time() < deadline
+        time.sleep(0.05)
+    assert activity.idle_for(running=False) == 0.0     # its end counts: the page can show it
+    now[0] = 1000.0
+    client.get("/api/state?active=1", headers=auth)    # you are using the page
+    assert activity.idle_for(running=False) == 0.0
+    now[0] = 1100.0
+    client.get("/api/state", headers=auth)             # a tab left alone
+    assert activity.idle_for(running=False) == 100.0
+
+
+def test_a_broken_config_stops_actions_not_the_view(hearth_home, tmp_path, monkeypatch):
+    config.write_default()
+    monkeypatch.setattr(actions.Runner, "from_config",
+                        classmethod(lambda cls, cfg, dry_run=False: cls(kb_dir=tmp_path,
+                                                                        dry_run=dry_run)))
+    client = TestClient_live()
+    auth = {"x-hearth-token": TOKEN32}
+    with Store() as store:
+        card = note_card(store)
+    shown = client.get("/api/cards", headers=auth).json()[0]["confirm"]
+    config.config_path().write_text("[llm.cloud]\nenabled = False\n")    # not valid TOML
+    for method, path in (("POST", f"/api/cards/{card}/fire?expect={shown}"),
+                         ("POST", "/api/run?origin=menubar"),
+                         ("PATCH", f"/api/cards/{card}?expect={shown}")):
+        got = client.request(method, path, headers=auth, json={"title": "x"})
+        assert got.status_code == 503 and "config.toml has an error" in got.json()["error"], path
+    assert client.get("/api/state", headers=auth).status_code == 200
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"            # nothing ran
+
+
+def test_the_helper_ignores_sighup(hearth_home, tmp_path):
+    import signal
+
+    import httpx
+
+    from hearth.web import app as web
+
+    log = tmp_path / "dashboard.log"
+    with open(log, "w") as out:
+        child = subprocess.Popen([sys.executable, "-m", "hearth", "serve", "--background"],
+                                 stdout=out, stderr=out)
+    try:
+        deadline = time.time() + 30
+        while not web.helper_path().exists():
+            assert child.poll() is None and time.time() < deadline, log.read_text()
+            time.sleep(0.05)
+        info = json.loads(web.helper_path().read_text())
+        child.send_signal(signal.SIGHUP)                  # a closed terminal
+        time.sleep(0.5)
+        assert child.poll() is None and web.helper_path().exists()
+        with httpx.Client(trust_env=False, timeout=5) as http:
+            assert http.get(f"http://127.0.0.1:{info['port']}/api/ping",
+                            headers={"x-hearth-token": info["token"]}).json()["ok"]
+        child.send_signal(signal.SIGTERM)
+        child.wait(20)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert not web.helper_path().exists()
+
+
+def test_launchctl_that_doesnt_answer_is_a_refusal_not_a_crash(tools, hearth_home, monkeypatch,
+                                                               capsys):
+    class Slow(FakeTools):
+        def __call__(self, args, **kw):
+            if args[1:2] in (["bootstrap"], ["load"]) and "dashboard" in str(args[-1]):
+                raise subprocess.TimeoutExpired(args, 20)       # launchd hangs on the helper
+            return super().__call__(args, **kw)
+    slow = Slow()
+    monkeypatch.setattr(subprocess, "run", slow)
+    assert agents.launchctl(["bootstrap", "gui/1", "/x/ai.hearth.dashboard.plist"]).returncode \
+        == 124
+    assert cli.main(["app", "install"]) == 1
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and "ai.hearth.dashboard" in err
+    assert menubar.agent_path().exists()                              # the app is set up
+
+
+@needs_swift
+def test_the_confirm_button_comes_alive_after_a_moment(harness, hearth_home):
+    with Store() as store:
+        doc = good_doc(store)
+    first, second = doc["cards"][0]["id"], doc["cards"][1]["id"]
+    [m] = ask(harness, "menu", [{"status": doc, "live": healthy(), "interaction": {
+        "flows": {str(first): "confirming", str(second): "confirming-ready"}}}], tz="UTC")
+    assert m["confirm_ready"] == [second]

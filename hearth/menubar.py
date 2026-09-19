@@ -442,7 +442,8 @@ def install(force: bool = False, runner=None, home: Path | None = None,
     try:
         agents.load(agent, LABEL, runner)
     except RuntimeError as e:
-        raise RuntimeError(f"{LABEL}: {e}") from e
+        also = f"; {helper_problem}" if helper_problem else ""
+        raise RuntimeError(f"{LABEL}: {e}{also}") from e
     status.refresh()
     return Installed(bundle, agent, built, time.monotonic() - started, helper_problem)
 

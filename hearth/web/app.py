@@ -55,6 +55,7 @@ class Settings:
         self._cfg: config.Config | None = None
         self._stamp = None
         self._lock = threading.Lock()
+        self.error: str | None = None      # config.toml as it is now doesn't parse
 
     def __call__(self) -> config.Config:
         if self.fixed is not None:
@@ -67,11 +68,21 @@ class Settings:
         with self._lock:
             if self._cfg is None or stamp != self._stamp:
                 try:
-                    self._cfg, self._stamp = config.load(), stamp
-                except config.ConfigError:
+                    self._cfg, self._stamp, self.error = config.load(), stamp, None
+                except config.ConfigError as e:
                     if self._cfg is None:
                         raise
+                    self._stamp, self.error = stamp, str(e)
             return self._cfg
+
+    def strict(self) -> config.Config:
+        """For anything that acts: the config, or ConfigError while config.toml doesn't
+        parse. The CLI and the nightly job stop on a broken config too; acting on the last
+        good one could, say, keep the cloud on after you switched it off."""
+        cfg = self()
+        if self.error is not None:
+            raise config.ConfigError(self.error)
+        return cfg
 
 
 class Activity:
@@ -95,6 +106,10 @@ class Activity:
             self.in_flight -= 1
             if touch:
                 self.last = self.clock()
+
+    def touch(self) -> None:
+        with self._lock:
+            self.last = self.clock()
 
     def idle_for(self, running: bool) -> float:
         with self._lock:
@@ -141,7 +156,12 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
         # Only the address the helper was started on (DNS rebinding gets a foreign Host).
         if hosts is not None and request.headers.get("host", "") not in hosts:
             return JSONResponse({"ok": False, "error": "wrong host"}, status_code=421)
-        return await call_next(request)
+        response = await call_next(request)
+        # Never inside another page's frame: a page on another local port could otherwise lay
+        # the signed-in dashboard under a decoy and have your click land on Run or Dismiss.
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        return response
 
     def store() -> Store:
         # One connection per request; the store is thread-safe but short-lived is simpler.
@@ -161,7 +181,8 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
                 raise HTTPException(status_code=403, detail="not from the dashboard's own page")
         # Only what you do counts as use: the open dashboard's status poll doesn't keep the
         # helper alive, and a request without the token never does.
-        poll = request.method == "GET" and request.url.path == "/api/state"
+        poll = (request.method == "GET" and request.url.path == "/api/state"
+                and request.query_params.get("active") != "1")   # the page says you're there
         activity.begin(touch=not poll)
         try:
             yield
@@ -227,7 +248,11 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     @app.post("/api/cards/{card_id}/fire")
     def api_fire(card_id: int, dry_run: bool = False, expect: str = "", at: float | None = None,
                  _=api, s: Store = Depends(store)):
-        runner = actions.Runner.from_config(settings(), dry_run=dry_run)
+        try:
+            runner = actions.Runner.from_config(settings.strict(), dry_run=dry_run)
+        except config.ConfigError as e:
+            event("dry-run" if dry_run else "fire", card_id, "config-error")
+            return JSONResponse({"ok": False, "error": _config_error(e)}, status_code=503)
         if not dry_run and not expect:
             # Only what the user was shown may run: the page sends the card's confirm digest.
             return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
@@ -277,8 +302,12 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
                                 status_code=400)
         try:
+            runner = actions.Runner.from_config(settings.strict())
+        except config.ConfigError as e:
+            return JSONResponse({"ok": False, "error": _config_error(e)}, status_code=503)
+        try:
             params = cards.edit(s, card_id, {k: str(v) for k, v in body.items()},
-                                expect=expect, runner=actions.Runner.from_config(settings()))
+                                expect=expect, runner=runner)
         except cards.Changed as e:
             return JSONResponse({"ok": False, "error": str(e), "changed": True},
                                 status_code=409)
@@ -329,6 +358,11 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
         if origin not in ORIGINS or not set(wanted) <= set(pipeline.FULL_STEPS):
             return JSONResponse({"ok": False, "error": "unknown origin or step"},
                                 status_code=400)
+        try:
+            settings.strict()
+        except config.ConfigError as e:
+            event("run", None, "config-error")
+            return JSONResponse({"ok": False, "error": _config_error(e)}, status_code=503)
         busy = runlock.holder()
         if busy is not None or not lock.acquire(blocking=False):
             event("run", None, "busy")
@@ -358,7 +392,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     def _run(wanted: list[str], origin: str = "dashboard") -> None:
         summary: list[str] = []
         try:
-            cfg = settings()                       # one config for the whole run
+            cfg = settings.strict()                # one config for the whole run
             model = model_factory()
             with Store() as s:
                 outcome = pipeline.full_run(
@@ -396,6 +430,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             state.running = False
             state.step = ""
             state.finished_at = time.time()
+            activity.touch()                  # the result is news: give the page time to show it
             lock.release()
             event("run", None, "finished")
 
@@ -426,6 +461,11 @@ def serve(cfg: config.Config | None = None, host: str = "127.0.0.1", port: int =
         subprocess.run(["/usr/bin/open", url], check=False)
     uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
     return url
+
+
+def _config_error(e: Exception) -> str:
+    return (f"config.toml has an error, so nothing was run: {e}. Fix it (`hearth doctor` "
+            "shows it too), then try again.")
 
 
 # --- the menu bar's helper -------------------------------------------------------------------
@@ -509,8 +549,11 @@ def serve_background(cfg: config.Config | None = None, idle_minutes: float = 10.
             why[0] = signal.Signals(signum).name
             raise SystemExit(0)
         if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, stopped)       # before dashboard.json exists: no gap
+            # launchd never sends SIGHUP; a closed terminal would, and uvicorn doesn't wait for
+            # a card being run on that one. The helper stops by itself when idle.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
         try:
             _write_helper({"schema": HELPER_SCHEMA, "pid": pid, "port": port, "token": token,
                            "started_at": time.time(), "version": __version__})

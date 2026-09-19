@@ -59,6 +59,7 @@ func interaction(_ json: JSON, now: Double) -> Interaction {
             guard let id = Int(key) else { continue }
             var flow = CardFlow()
             if name == "confirming" { flow.phase = .confirming(digest: "", since: now) }
+            if name == "confirming-ready" { flow.phase = .confirming(digest: "", since: now - 1) }
             if name == "working" { flow.phase = .working }
             out.flows[id] = flow
         }
@@ -105,6 +106,7 @@ func menuJSON(_ state: MenuState) -> [String: Any] {
         "more": state.more, "notes": notes, "log": state.logAvailable,
         "flows": Dictionary(uniqueKeysWithValues: state.flows.map { (String($0.key), phaseName($0.value)) }),
         "can_run_now": state.canRunNow, "can_reload": state.canReload,
+        "confirm_ready": state.confirmReady.sorted(),
         "notices": state.notices,
     ]
 }

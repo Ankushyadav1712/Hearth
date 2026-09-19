@@ -259,7 +259,7 @@ $("#run").onclick = async () => {
 async function refreshState() {
   let state;
   try {
-    state = await api("/api/state");
+    state = await api(Date.now() - lastInput < 60000 ? "/api/state?active=1" : "/api/state");
   } catch (e) {
     $("#summary").replaceChildren(el("span", { className: "msg bad", textContent: e.message }));
     return null;
@@ -279,6 +279,13 @@ async function refreshState() {
 function refreshTab() {
   const loaders = { cards: loadCards, notes: loadNotes, items: loadItems, logs: loadLog, status: () => {} };
   (loaders[activeTab] || (() => {}))();
+}
+
+// The status poll keeps Hearth's helper running only while you're using this page (a key or a
+// click in the last minute): a tab left open doesn't keep it going forever.
+let lastInput = Date.now();
+for (const kind of ["keydown", "pointerdown", "input"]) {
+  addEventListener(kind, () => { lastInput = Date.now(); }, { capture: true, passive: true });
 }
 
 let wasRunning = false;

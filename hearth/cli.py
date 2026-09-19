@@ -695,8 +695,11 @@ def cmd_app(args: argparse.Namespace) -> int:
         problems.append("it isn't set to start at login")
     elif state["loaded"] is False:
         problems.append("its login item isn't loaded")
-    if not state["helper"] or state["helper_loaded"] is False:
+    if not state["helper"]:
         problems.append("its helper (which runs cards for it) isn't set up")
+    elif state["helper_loaded"] is False:
+        problems.append("its helper (which runs cards for it) isn't loaded: if it's switched off "
+                        "in System Settings → General → Login Items & Extensions, switch it on")
     for problem in problems:
         print(f"  ! {problem}")
     if problems:

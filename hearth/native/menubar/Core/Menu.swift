@@ -50,6 +50,7 @@ struct MenuState: Equatable {
     var notes: NotesTarget
     var logAvailable = false          // nightly.log exists
     var flows: [Int: CardFlow.Phase] = [:]   // Run… and what came of it, per shown card
+    var confirmReady: Set<Int> = []           // confirming, and past the settle time
     var dismissing: Set<Int> = []
     var runNow: Activity = .idle
     var canRunNow = false             // no run going, none being asked for
@@ -167,6 +168,12 @@ struct MenuState: Equatable {
                          notes: notes, logAvailable: live.logMtime != nil,
                          flows: interaction.flows.filter { ids.contains($0.key) }
                              .mapValues(\.phase),
+                         confirmReady: Set(interaction.flows.compactMap { id, flow in
+                             guard ids.contains(id),
+                                   case .confirming(_, let since) = flow.phase,
+                                   now - since >= CardFlow.settle else { return nil }
+                             return id
+                         }),
                          dismissing: interaction.dismissing.intersection(ids),
                          runNow: interaction.runNow,
                          canRunNow: doc.active == nil && interaction.runNow != .working,
