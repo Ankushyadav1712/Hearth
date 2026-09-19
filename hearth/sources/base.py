@@ -58,16 +58,21 @@ class Item:
     text: str
     ts: float                 # Unix seconds of the newest content in the item
     meta: dict = field(default_factory=dict)
+    # For text made afresh on every read (an image model's description, whose wording can vary):
+    # what the item is, so re-reading it doesn't look like a change. None: the text itself.
+    identity: str | None = None
 
     @property
     def content_hash(self) -> str:
-        return hashlib.sha256(f"{self.title}\n{self.text}".encode()).hexdigest()
+        basis = self.identity if self.identity is not None else f"{self.title}\n{self.text}"
+        return hashlib.sha256(basis.encode()).hexdigest()
 
 
 @dataclass
 class Batch:
     items: list[Item]
     cursor: str | None        # store this and pass it back next run
+    notes: list[str] = field(default_factory=list)   # for the run summary: counts, never content
 
 
 class SourceUnavailable(RuntimeError):

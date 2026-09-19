@@ -158,6 +158,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
           f"unchanged {c['unchanged']}.")
     if result.stopped_early:
         print(f"Stopped at --limit {args.limit}; run again to continue.")
+    for name, notes in result.notes.items():
+        for note in notes:
+            print(f"{name}: {note}")
     for name, err in result.errors.items():
         print(f"{name}: {err}", file=sys.stderr)
     return 1 if result.errors else 0

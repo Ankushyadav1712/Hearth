@@ -115,7 +115,7 @@ def entries(store: Store, days: int = LOOKBACK_DAYS, limit: int = MAX_ENTRIES) -
 
 ORIGIN = {"calendar": "already in the calendar", "reminders": "already a reminder",
           "mail": "email", "imessage": "iMessage", "whatsapp": "WhatsApp",
-          "notes": "Apple Notes", "files": "file"}
+          "notes": "Apple Notes", "files": "file", "images": "image"}
 
 
 def render_entries(items: list[dict]) -> str:

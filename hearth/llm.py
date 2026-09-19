@@ -43,7 +43,9 @@ class OllamaClient:
 
     def __init__(self, cfg: config.LocalLLM, http: httpx.Client | None = None):
         self.cfg = cfg
-        self.http = http or httpx.Client()
+        # trust_env=False: raw text goes to this server, so a proxy from the environment or
+        # System Settings must never sit in between (httpx doesn't exempt localhost from it).
+        self.http = http or httpx.Client(trust_env=False)
 
     def chat_json(self, system: str, user: str, schema: dict, max_tokens: int = 512) -> str:
         """One structured-output chat turn. Returns the raw JSON text the model produced."""
@@ -66,7 +68,7 @@ class OllamaClient:
         url = f"{self.cfg.url.rstrip('/')}/api/chat"
         try:
             r = self.http.post(url, json=body, timeout=self.TIMEOUT)
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             raise LocalLLMError(f"Ollama unreachable at {self.cfg.url}: {type(e).__name__}") from e
         if r.status_code == 404:
             raise LocalLLMError(f"model {self.cfg.model!r} not found; run `ollama pull {self.cfg.model}`")

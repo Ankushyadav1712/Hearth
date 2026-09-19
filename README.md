@@ -35,7 +35,7 @@ Hearth's answer is written into the code, not the marketing:
 ## How it works
 
 ```
-  files · Apple Notes · iMessage · WhatsApp        (read-only, WAL-safe copies)
+  files · images · Apple Notes · iMessage · WhatsApp   (read-only, WAL-safe copies)
                       │
                       ▼
         triage on your Mac (Ollama, qwen3:4b)      keep / junk / sensitive + summary
@@ -65,14 +65,15 @@ python3 -m venv venv.nosync && ln -s venv.nosync .venv     # see the iCloud note
 
 brew install ollama && ollama serve                        # in another terminal
 ollama pull qwen3:4b                                       # ~2.5 GB
+ollama pull gemma3:4b                                      # optional, ~3.3 GB: describes images
 
 .venv/bin/hearth init
 .venv/bin/hearth doctor
 ```
 
 `hearth doctor` checks Python, the Mac, folder permissions, your config, Ollama and the model,
-disk space, Full Disk Access, power and the knowledge-base folder, and tells you how to fix
-whatever it finds.
+disk space, Full Disk Access, power and the knowledge-base folder (and, with images on, text
+recognition and the image model), and tells you how to fix whatever it finds.
 
 > **iCloud note.** If the project lives in Desktop or Documents with iCloud Drive sync on,
 > iCloud marks dot-folders hidden and Python 3.14 then skips `.pth` files, which breaks editable
@@ -100,6 +101,7 @@ run them, read your notes, and see every log.
 | `calendar` | Calendar events from the last 30 and next 60 days; a repeating event is one item | Full Disk Access |
 | `reminders` | open reminders, and ones completed in the last 30 days | Full Disk Access |
 | `mail` | Apple Mail from the last 30 days (skips Junk, Trash and Drafts) — needs an account in the Mail app | Full Disk Access |
+| `images` | screenshots and photos of documents in chosen folders: text read on your Mac by Apple's Vision; images with little text described by the local image model | Apple's Command Line Tools; optionally `gemma3:4b` |
 
 ```sh
 .venv/bin/hearth sources                    # what's enabled and readable
@@ -112,6 +114,20 @@ writing. Chat sources are off until you list specific chats in `include_chats`. 
 Reminders and Mail are off until you enable them (`hearth config update` adds their sections to
 an older config). Upcoming events and reminders are shown to cards as "upcoming" and "already in
 the calendar", so Hearth suggests preparing for them rather than creating duplicates.
+
+**Images** are off until you enable `[sources.images]`. Each run reads up to 100
+`.png .jpg .heic .webp .gif .tiff` files: the newest ones on the first run, then new ones in
+the order they arrived (icons and thumbnails under 10 KB, anything in `~/Library` and the Photos
+library are skipped). The text is read by a small Swift helper that
+Hearth compiles on your Mac from `hearth/native/ocr.swift` the first time (about 20 s; nothing
+is downloaded). Images with little text, such as photos and diagrams, go to the image model
+instead, which writes a sentence or two about them; without that model they are passed over,
+and pulling it later only helps with new images.
+
+**iCloud.** With "Optimize Mac Storage" on, some files in Desktop and Documents exist only in
+iCloud, and opening one downloads it. The files and images sources never open those: they're
+left where they are and counted once in the run summary. Downloading a file changes its change
+time, so one you download yourself is normally read on a later run.
 
 ### Knowledge base
 
@@ -220,6 +236,7 @@ names = ["Your Name"]           # so you're never listed as one of your own cont
 [llm.local]
 model = "qwen3:4b"              # any Ollama model
 url = "http://127.0.0.1:11434"
+vision_model = "gemma3:4b"      # describes images with little text; "" turns that off
 
 [llm.cloud]
 enabled = false                 # off by default
@@ -235,6 +252,11 @@ paths = ["~/Documents", "~/Desktop", "~/Downloads"]
 enabled = false
 include_chats = []              # explicit opt-in, e.g. ["Mum", "+15551234567"]
 days = 90
+
+[sources.images]
+enabled = false
+paths = ["~/Documents", "~/Desktop", "~/Downloads"]
+max_items = 100                 # images per run (the newest ones on the first run)
 
 [privacy]
 deny_terms = []                 # items mentioning these are dropped, model never sees them
@@ -280,19 +302,25 @@ every request is recorded with its size, a hash and a redacted preview. (The one
 an email card you fire in Gmail mode: that single draft is handed to Gmail in your browser, as
 if you had typed it there.) Items judged sensitive —
 health, money, legal, credentials, your own blocked words — are dropped without storing any
-text. Your notes live in a plain folder you can read, edit or delete at any time, and
+text. Images never leave your Mac either: text is read on-device, and the copy handed to the
+local image model is shrunk and stripped of its metadata (camera, GPS position) first. Hearth's
+requests to Ollama never go through a proxy, even one set in System Settings. (This assumes the
+models in `[llm.local]` run on your Mac: Ollama's `-cloud` models run on Ollama's servers.) Your notes live in
+a plain folder you can read, edit or delete at any time, and
 `hearth wipe` removes everything. There is no telemetry, no account and no server.
 
 ## Development
 
 ```sh
-.venv/bin/pytest                        # 403 tests
+.venv/bin/pytest                        # the whole suite, about 20 s
 .venv/bin/python -m pyflakes hearth tests scripts
 .venv/bin/python scripts/eval_triage.py # triage quality on 16 labelled synthetic items
 ```
 
-Tests build their own fake Messages, WhatsApp, Notes and Contacts databases; no real data is
-ever involved, and every test runs in a temporary home directory.
+Tests build their own fake Messages, WhatsApp, Notes and Contacts databases and draw their own
+synthetic images; no real data is ever involved, and every test runs in a temporary home
+directory. On a Mac with the Command Line Tools, the image tests also run Apple's real text
+recognition and `sips`.
 
 ```
 hearth/
@@ -302,7 +330,9 @@ hearth/
   kb.py          the Markdown knowledge base cards.py      proposals
   actions.py     the action sandbox          mcp_server.py local MCP server
   scheduler.py   the nightly LaunchAgent     web/          dashboard (no external assets)
-  sources/       files, notes, imessage, whatsapp, contacts
+  ocr.py         text in images              native/       the Swift helper ocr.py builds
+  vision.py      image descriptions (Ollama)
+  sources/       files, images, notes, imessage, whatsapp, contacts, calendar, reminders, mail
 ```
 
 [PLAN.md](PLAN.md) has the design and the milestone history.
@@ -316,6 +346,10 @@ hearth/
   firing them.
 - **Speed**: about 2–4 s per item once the model is loaded, and roughly 100 s for the first load
   on an 8 GB Mac.
+- **Images**: reading text takes about half a second for a small image and 2–5 s for a
+  full-screen Retina screenshot, which is read in tiles so small text survives; a first run of
+  100 screenshots can take a few minutes. Describing an image with the local model is slower
+  still (likely tens of seconds each on an 8 GB Mac), and handwriting is read less reliably.
 - **Full Disk Access** is required for Notes and Messages. You grant it yourself in System
   Settings; Hearth never edits permission databases.
 - Not a security-audited product. Read the code — that's the point.

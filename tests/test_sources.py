@@ -209,8 +209,11 @@ def docs(hearth_home):
     return root
 
 
-def files_source(root, limit=500):
-    return files.FilesSource(src_cfg(enabled=True, paths=[str(root)], max_files_per_run=limit))
+def files_source(root, limit=500, now=None):
+    # Tests date files a few seconds ahead (so their mtime outweighs the ctime they were just
+    # given); the scan's clock is set an hour ahead so those dates count as the past.
+    return files.FilesSource(src_cfg(enabled=True, paths=[str(root)], max_files_per_run=limit),
+                             now=time.time() + 3600 if now is None else now)
 
 
 def test_files_reads_supported_documents(docs):
@@ -222,6 +225,68 @@ def test_files_reads_supported_documents(docs):
     assert by_name["lisbon.md"].kind == "file"
     assert by_name["lisbon.md"].key == str(docs / "Trips" / "lisbon.md")
     assert float(batch.cursor) >= max(i.ts for i in batch.items)
+
+
+def test_files_leaves_icloud_only_documents_alone(docs, monkeypatch):
+    """Opening a document iCloud keeps only online would download it. A real (harmless) user
+    flag stands in for SF_DATALESS, which only iCloud can set."""
+    import stat
+    monkeypatch.setattr(files, "SF_DATALESS", stat.UF_NODUMP)
+    online = docs / "online.md"
+    online.write_text("Kept in iCloud only: reading this would download it.")
+    os.chflags(online, stat.UF_NODUMP)
+    opened = []
+    real = files.read_text
+    monkeypatch.setattr(files, "read_text", lambda p: opened.append(p.name) or real(p))
+    src = files_source(docs)
+    batch = src.read(None)
+    assert "online.md" not in {i.title for i in batch.items} and "online.md" not in opened
+    assert batch.notes == ["1 document(s) are only in iCloud, so they were left there "
+                           "(opening them would download them)."]
+    assert src.read(batch.cursor).notes == []        # told once, not every run
+
+
+def test_files_says_when_macos_blocks_a_document(docs, monkeypatch):
+    real = files.read_text
+
+    def blocked(p):
+        if p.name == "notes.txt":
+            raise PermissionError(1, "Operation not permitted")
+        return real(p)
+    monkeypatch.setattr(files, "read_text", blocked)
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    batch = files_source(docs).read(None)
+    assert "notes.txt" not in {i.title for i in batch.items}
+    [note] = batch.notes
+    assert note.startswith("1 document(s) couldn't be opened because macOS blocked access")
+    assert "iTerm" in note and "notes" not in note
+
+
+def test_files_a_document_dated_far_ahead_waits_instead_of_blocking(docs):
+    now = time.time() + 5
+    wrong = docs / "wrong-clock.md"
+    wrong.write_text("A document from a machine whose clock is years ahead.")
+    os.utime(wrong, (now + 10 * 86400, now + 10 * 86400))
+    src = files_source(docs, now=now)
+    batch = src.read(None)
+    assert "wrong-clock.md" not in {i.title for i in batch.items}
+    assert float(batch.cursor) <= now
+    fresh = docs / "fresh.md"
+    fresh.write_text("Written the next day, and it must still be read.")
+    later = files_source(docs, now=now + 86400).read(batch.cursor)
+    assert "fresh.md" in {i.title for i in later.items}
+
+
+def test_files_equal_times_at_the_cap_are_read_together(docs):
+    src = files_source(docs, limit=1)
+    cursor = src.read(None).cursor
+    t = float(cursor) + 10
+    for name in ("x.md", "y.md"):
+        p = docs / name
+        p.write_text(f"Document {name} with enough text to keep.")
+        os.utime(p, (t, t))
+    batch = src.read(cursor)
+    assert sorted(i.title for i in batch.items) == ["x.md", "y.md"]
 
 
 def test_files_incremental(docs):

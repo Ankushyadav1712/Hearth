@@ -24,7 +24,7 @@ class ListSource(sources.Source):
         self.seen_cursors.append(cursor)
         if self.error:
             raise self.error
-        return Batch(list(self.items), self.cursor)
+        return Batch(list(self.items), self.cursor, list(getattr(self, "notes", [])))
 
 
 def mk(key, text="text", source="files"):
@@ -282,3 +282,26 @@ def test_unchanged_item_gets_its_new_date_without_being_judged_again(store):
     result = run(store, {"calendar": ListSource("calendar", [moved])}, model)
     assert model.calls == [] and result.counters["unchanged"] == 1
     assert store.conn.execute("SELECT ts FROM items").fetchone()[0] == 2000.0
+
+
+def test_model_down_while_reading_stops_the_run_and_keeps_the_cursor(store):
+    """The images source uses the local model while reading (descriptions)."""
+    store.set_pointer("images", "c0")
+    images = ListSource("images", [], error=LocalLLMError("Ollama unreachable at x: ConnectError"))
+    later = ListSource("notes", [mk("a", source="notes")])
+    result = run(store, {"images": images, "notes": later}, FakeModel(keep()))
+    assert result.model_down and result.status == "model-down"
+    assert result.errors == {"images": "Ollama unreachable at x: ConnectError"}
+    assert store.get_pointer("images") == "c0" and later.seen_cursors == []
+    [row] = store.recent("runs", 1)
+    assert row["status"] == "model-down"
+
+
+def test_source_notes_reach_the_summary_and_the_run_log(store):
+    src = ListSource("images", [mk("a", source="images")])
+    src.notes = ["3 image(s) are only in iCloud, so they were left there."]
+    result = run(store, {"images": src}, FakeModel(keep()))
+    lines = pipeline.summarize(result, config.load())
+    assert lines[-1] == "images: 3 image(s) are only in iCloud, so they were left there."
+    [row] = store.recent("runs", 1)
+    assert json.loads(row["counters"])["notes"] == {"images": src.notes}

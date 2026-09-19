@@ -48,6 +48,7 @@ names = []                      # your own name(s), so Hearth never lists you as
 provider = "ollama"
 model = "qwen3:4b"
 url = "http://127.0.0.1:11434"
+vision_model = "gemma3:4b"      # describes images with little text; "" turns that off
 
 [llm.cloud]
 # Off by default. When enabled, only redacted text (never raw data) is sent,
@@ -93,6 +94,11 @@ enabled = false                 # the Mail app needs an account for this to find
 days = 30
 max_items = 300                 # newest messages per run
 
+[sources.images]
+enabled = false                 # screenshots and photos of documents in these folders
+paths = ["~/Documents", "~/Desktop", "~/Downloads"]
+max_items = 100                 # images per run (the newest ones on the first run)
+
 [privacy]
 deny_terms = []                 # items mentioning any of these are treated as sensitive
 redact_names = false
@@ -121,6 +127,7 @@ class LocalLLM:
     provider: str = "ollama"
     model: str = "qwen3:4b"
     url: str = "http://127.0.0.1:11434"
+    vision_model: str = "gemma3:4b"
 
 
 @dataclass
@@ -197,7 +204,8 @@ class ConfigError(ValueError):
     pass
 
 
-SOURCE_NAMES = ("files", "notes", "imessage", "whatsapp", "calendar", "reminders", "mail")
+SOURCE_NAMES = ("files", "notes", "imessage", "whatsapp", "calendar", "reminders", "mail",
+                "images")
 # Sources whose data sits in app databases that macOS protects with Full Disk Access.
 PROTECTED_SOURCES = ("notes", "imessage", "whatsapp", "calendar", "reminders", "mail")
 # Per-source values used when a setting is absent (on top of SourceConfig's own defaults).
@@ -205,6 +213,7 @@ SOURCE_DEFAULTS: dict[str, dict] = {
     "calendar": {"days": 30},
     "reminders": {"days": 30},
     "mail": {"days": 30},
+    "images": {"paths": ["~/Documents", "~/Desktop", "~/Downloads"], "max_items": 100},
 }
 CLOUD_PROVIDERS = ("anthropic", "openai", "openai_compatible")
 CLOUD_TASKS = ("kb", "cards")

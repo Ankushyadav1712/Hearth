@@ -119,6 +119,10 @@ def describe(item: Item) -> str:
     if item.kind == "reminder":
         state = "completed" if item.meta.get("completed") else "open"
         return f"a reminder (to-do) the user wrote, {state}"
+    if item.kind == "image":
+        how = ("described by an image model" if item.meta.get("method") == "vision"
+               else "its text was read by on-device text recognition")
+        return f"an image from the user's files (a screenshot or photo); {how}"
     if item.kind == "email":
         direction = "sent by the user" if item.meta.get("sent") else "received by the user"
         return f"an email {direction}"
@@ -133,7 +137,7 @@ def user_prompt(item: Item, known_topics: Iterable[str] = ()) -> str:
     known = ", ".join(known_topics)
     return (
         f"Item type: {describe(item)}\n"
-        f"Title: {item.title}\n"
+        f"Title: {' '.join(item.title.split())}\n"      # a file name may hold line breaks
         f"Date: {date}\n"
         + (f"Existing topics (reuse one if it fits): {known}\n" if known else "")
         + f"-----\n{item.text}\n-----\n"
