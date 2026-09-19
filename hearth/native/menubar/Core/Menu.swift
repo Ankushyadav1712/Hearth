@@ -64,9 +64,14 @@ struct MenuState: Equatable {
                              nextRun: nil, warnings: warnings, cards: [], more: 0,
                              notes: .none, logAvailable: live.logMtime != nil)
         }
-        // Live facts win over the snapshot: a run whose process is gone isn't running, and the
+        // Live facts win over the snapshot: a run whose process is gone didn't finish (Hearth
+        // would have said so), so it counts as interrupted, as `hearth status` counts it; and the
         // nightly job's plist is looked at now.
-        if live.activeAlive == false { doc.active = nil }
+        if live.activeAlive == false, let gone = doc.active {
+            doc.interrupted += 1
+            if let since = gone.since { doc.interruptedAt = max(doc.interruptedAt ?? since, since) }
+            doc.active = nil
+        }
         if let plist = live.nightlyPlist { doc.schedule.installed = plist }
         let jobLoaded: Bool? = doc.schedule.installed ? live.jobLoaded : nil
 
@@ -129,8 +134,7 @@ struct MenuState: Equatable {
         let notes: NotesTarget
         if doc.kbProtected {
             notes = .protected
-        } else if doc.kbExists, let path = doc.kbPath, path.hasPrefix("/"),
-                  !path.split(separator: "/").contains("..") {
+        } else if doc.kbExists, let path = doc.kbPath, plainFolder(path) {
             notes = .open(path)
         } else {
             notes = .none
@@ -141,6 +145,21 @@ struct MenuState: Equatable {
                          cards: shown.map { view($0, now: now, clock: clock) }, more: more,
                          notes: notes, logAvailable: live.logMtime != nil)
     }
+
+    /// Could this be the notes folder? An absolute path, no "..", and not something Finder
+    /// would treat as an app or a document to open (it's only ever shown, never opened).
+    static func plainFolder(_ path: String) -> Bool {
+        let parts = path.split(separator: "/")
+        guard path.hasPrefix("/"), !parts.contains(".."), !parts.contains("."),
+              let last = parts.last else { return false }
+        let ext = (String(last) as NSString).pathExtension.lowercased()
+        return ext.isEmpty || !packageExtensions.contains(ext)
+    }
+
+    static let packageExtensions: Set<String> = [
+        "app", "command", "tool", "terminal", "workflow", "action", "scpt", "scptd",
+        "applescript", "pkg", "mpkg", "bundle", "plugin", "prefpane", "webloc", "inetloc",
+        "fileloc", "shortcut", "sh", "url"]
 
     static func view(_ card: Card, now: Double, clock: Clock) -> CardView {
         var details = card.preview.map {

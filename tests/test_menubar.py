@@ -279,8 +279,8 @@ def healthy(**kw):
     return {"now": NOW, "nightly_plist": True, "job_loaded": True, **kw}
 
 
-def menu(harness, *cases):
-    return ask(harness, "menu", [{"status": s, "live": live} for s, live in cases], tz="UTC")
+def menu(harness, *cases, tz="UTC"):
+    return ask(harness, "menu", [{"status": s, "live": live} for s, live in cases], tz=tz)
 
 
 @needs_swift
@@ -320,7 +320,11 @@ def test_the_menu_follows_the_live_facts(harness, hearth_home):
     assert [w["id"] for w in not_loaded["warnings"]] == ["job-not-loaded"]
     assert running["icon"] == "running"
     assert running["header"][0] == "Running now: nightly job, since 14:12 · reading and triaging"
-    assert dead["icon"] == "cards" and not dead["header"][0].startswith("Running")
+    # Its process is gone and it never said it finished: interrupted, as `hearth status` says.
+    assert dead["icon"] == "attention" and not dead["header"][0].startswith("Running")
+    assert dead["warnings"] == [{"id": "interrupted", "level": "warn", "fix": "hearth run",
+                                 "text": "A run was interrupted before it finished (started "
+                                         "Mon 21 Sep 14:12)."}]
     assert off["icon"] == "attention" and [w["id"] for w in off["warnings"]] == ["job-off"]
     assert outdated["icon"] == "cards"                         # info doesn't raise the flag
     assert [(w["id"], w["level"]) for w in outdated["warnings"]] == [("app-outdated", "info")]
@@ -372,6 +376,11 @@ def test_where_the_notes_button_goes(harness, hearth_home, tmp_path):
     got = menu(harness, (shown, healthy()), (protected, healthy()), (odd, healthy()))
     assert [m["notes"] for m in got] == [f"open:{tmp_path / 'Hearth Knowledge'}", "protected",
                                          "none"]
+    # Never something Finder would run or open as a document, or a path that climbs out.
+    for path in ("/System/Applications/Calculator.app", "/Users/x/kb/run.command",
+                 "/Users/x/kb/../Evil", "/Users/x/./kb", "/Users/x/kb/Go.WEBLOC"):
+        odd["kb"]["path"] = path
+        assert menu(harness, (odd, healthy()))[0]["notes"] == "none", path
 
 
 @needs_swift
@@ -465,55 +474,104 @@ def test_the_same_source_builds_the_same_app_anywhere(real_builds):
 
 # --- what the source may do (the app's whole reach, checked statically) ----------------------
 
+def code(text: str) -> str:
+    """Swift source without its comments (which may name what the code avoids). String
+    literals are kept whole, so a "//" inside one can't hide the rest of its line."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text.startswith('"""', i):
+            end = text.find('"""', i + 3)
+            end = n if end < 0 else end + 3
+            out.append(text[i:end])
+            i = end
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"' and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
 def sources():
-    """Every Swift file's code, without its comments (which may name what the code avoids)."""
-    return {p.relative_to(SOURCE).as_posix(): re.sub(r"//.*", "", p.read_text())
+    return {p.relative_to(SOURCE).as_posix(): code(p.read_text())
             for p in SOURCE.glob("*/*.swift")}
+
+
+def test_the_comment_stripper_keeps_strings_whole():
+    assert code('let u = "https://x" ; Process() // Process\n/* NSWorkspace */ a') == \
+        'let u = "https://x" ; Process() \n a'
+
+
+# Anything that can start a program, open a file, a URL or an app, reach the network or the
+# pasteboard, or look up code by name at run time. None of it anywhere, except below.
+FORBIDDEN = ("URLSession", "NWConnection", "import Network", "import WebKit",
+             "import CoreServices", "NSTask", "launchPath", "launchedProcess", "Process.run",
+             "posix_spawn", "execv", "execl", "fork(", "popen(", "system(", "dlopen", "dlsym",
+             "NSClassFromString", "NSSelectorFromString", "NSAppleScript", "NSUserUnixTask",
+             "NSUserScriptTask", "NSUserAppleScriptTask", "AESend", "LSOpen", "osascript",
+             "/bin/sh", "/bin/zsh", "/bin/bash", "curl", "NSPasteboard", "CFSocket", "socket(",
+             "openURL", "onOpenURL")
 
 
 def test_only_system_code_reaches_outside_the_app():
     for name, text in sources().items():
-        if not name.startswith("System/"):
-            for word in ("Process", "NSWorkspace", "URLSession", "NSAppleScript", "NSPasteboard",
-                         "import Network", "import WebKit"):
-                assert not re.search(rf"\b{word}\b", text), f"{word} in {name}"
-    for name, text in sources().items():
-        for word in ("URLSession", "NWConnection", "import Network", "import WebKit", "NSTask",
-                     "launchPath", "posix_spawn", "execv", "popen(", "system(", "dlopen",
-                     "NSAppleScript", "osascript", "/bin/sh", "/bin/zsh", "python",
-                     "NSPasteboard", "CFSocket"):
+        for word in FORBIDDEN:
             assert word not in text, f"{word} in {name}"
+        if not name.startswith("System/"):
+            for word in ("Process", "NSWorkspace", "Opener", "Launchctl", "kickstart"):
+                assert not re.search(rf"\b{word}\b", text), f"{word} in {name}"
 
 
 def test_the_only_program_is_launchctl_print_for_the_nightly_job():
+    found = {name: len(re.findall(r"\bProcess\b", text)) for name, text in sources().items()}
+    assert {name: n for name, n in found.items() if n} == {"System/Launchctl.swift": 1}
+    text = sources()["System/Launchctl.swift"]
+    assert "let process = Process()" in text
     all_text = "\n".join(sources().values())
     assert all_text.count("executableURL") == 1
-    text = sources()["System/Launchctl.swift"]
     assert 'process.executableURL = URL(fileURLWithPath: "/bin/launchctl")' in text
     literals = set(re.findall(r'"((?:[^"\\]|\\.)*)"', text))
     assert literals == {"/bin/launchctl", "print", r"gui/\(getuid())/\(Labels.nightly)"}
-    labels = re.findall(r'"(ai\.hearth\.[a-z]+)"', all_text)
-    assert labels == ["ai.hearth.nightly"]
+    assert re.findall(r'"(ai\.hearth\.[a-z]+)"', all_text) == ["ai.hearth.nightly"]
 
 
 def test_nothing_is_opened_but_the_notes_folder_and_the_log():
+    allowed = {
+        ("System/Opener.swift", "NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)"),
+        ("System/Opener.swift", "NSWorkspace.shared.open(url)"),
+        ("System/HearthApp.swift",
+         "wakeObserver = NSWorkspace.shared.notificationCenter.addObserver("),
+        ("System/HearthApp.swift",
+         "forName: NSWorkspace.didWakeNotification, object: nil, queue: .main"),
+    }
     uses = [(name, line.strip()) for name, text in sources().items()
             for line in text.splitlines() if "NSWorkspace" in line]
-    assert {name for name, _ in uses} == {"System/Opener.swift", "System/HearthApp.swift"}
-    calls = [line for _, line in uses if "NSWorkspace.shared." in line]
-    assert sorted(calls) == sorted([
-        "NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)",
-        "NSWorkspace.shared.open(url)",
-        "wakeObserver = NSWorkspace.shared.notificationCenter.addObserver("])
+    assert sorted(uses) == sorted(allowed)                      # each exactly once
+    for name, text in sources().items():
+        if name != "System/Opener.swift":
+            assert not re.search(r"selectFile|activateFileViewer|NSDocumentController|"
+                                 r"NSOpenPanel|NSSavePanel|NSSharingService", text), name
     app = sources()["System/HearthApp.swift"]
-    assert re.findall(r"Opener\.\w+\([^)]*\)", app) == ["Opener.revealFolder(path)",
-                                                        "Opener.openLog(paths.nightlyLog)"]
+    assert re.findall(r"\bOpener\.\w+\([^)]*\)", app) == ["Opener.revealFolder(path)",
+                                                          "Opener.openLog(paths.nightlyLog)"]
+    assert [name for name, text in sources().items() if re.search(r"\bOpener\.", text)] == \
+        ["System/HearthApp.swift"]
 
 
 def test_card_text_is_never_markdown_or_a_link():
     for name, text in sources().items():
-        for word in ("LocalizedStringKey(", "AttributedString(markdown", "Link(", "openURL",
-                     "onOpenURL", "NSAttributedString(html"):
+        for word in ("LocalizedStringKey(", "AttributedString(markdown", "Link(",
+                     "NSAttributedString(html"):
             assert word not in text, f"{word} in {name}"
         for match in re.finditer(r"\bText\(", text):
             after = text[match.end():].lstrip()
@@ -521,6 +579,68 @@ def test_card_text_is_never_markdown_or_a_link():
             if after.startswith('"'):
                 literal = re.match(r'"((?:[^"\\]|\\.)*)"', after).group(1)
                 assert "\\(" not in literal, f"{name}: interpolation in Text({literal})"
+
+
+@pytest.mark.parametrize("file, trick", [
+    ("System/Opener.swift", 'func a() { let ws = NSWorkspace.shared; ws.open(URL(string: "https://x")!) }'),
+    ("System/Opener.swift", 'func b() { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), '
+                            'arguments: []) }'),
+    ("UI/MenuView.swift", 'func c() { let u = "https://example.com"; '
+                          'NSWorkspace.shared.open(URL(string: u)!) }'),
+    ("Core/Paths.swift", 'func d(_ p: String) { _ = LSOpenCFURLRef(URL(fileURLWithPath: p) as CFURL, '
+                         'nil) }'),
+    ("System/Launchctl.swift", 'func e() { let p = Process(); '
+                               'p.executableURL = URL(fileURLWithPath: "/usr/bin/curl") }'),
+    ("System/HearthApp.swift", 'func f() { Opener.openLog(URL(fileURLWithPath: "/tmp/x.app")) }'),
+    ("Core/Menu.swift", 'func g() { _ = dlsym(nil, "system") }'),
+    ("UI/MenuView.swift", 'func h(_ t: String) -> some View { Text(LocalizedStringKey(t)) }'),
+])
+def test_the_scan_catches_known_tricks(tmp_path, monkeypatch, file, trick):
+    root = tmp_path / "src"
+    shutil.copytree(SOURCE, root)
+    with open(root / file, "a") as f:
+        f.write("\n" + trick + "\n")
+    monkeypatch.setattr(sys.modules[__name__], "SOURCE", root)
+    caught = 0
+    for scan in (test_only_system_code_reaches_outside_the_app,
+                 test_the_only_program_is_launchctl_print_for_the_nightly_job,
+                 test_nothing_is_opened_but_the_notes_folder_and_the_log,
+                 test_card_text_is_never_markdown_or_a_link):
+        try:
+            scan()
+        except AssertionError:
+            caught += 1
+    assert caught, trick
+
+
+# What the compiled programs import, whatever the source looks like.
+NEVER_IMPORTED = re.compile(
+    r"^_(posix_spawn\w*|execv\w*|execl\w*|fork|vfork|system|popen|LSOpen\w*|AESend\w*|dlopen|"
+    r"dlsym|NSClassFromString|NSSelectorFromString|socket|connect)$"
+    r"|^_OBJC_CLASS_\$_(NSAppleScript|NSUserUnixTask|NSUserScriptTask|NSUserAppleScriptTask|"
+    r"NSPasteboard|NSURLSession\w*|NSURLConnection)$")
+SYSTEM_ONLY = re.compile(r"^_OBJC_CLASS_\$_(NSTask|NSWorkspace)$")
+
+
+def imported(binary: Path) -> set[str]:
+    proc = subprocess.run(["/usr/bin/nm", "-u", str(binary)], capture_output=True, text=True,
+                          timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    return set(proc.stdout.split())
+
+
+@needs_swift
+def test_the_test_programs_cannot_start_or_open_anything(harness, renderer):
+    for binary in (harness, renderer):
+        bad = sorted(s for s in imported(binary) if NEVER_IMPORTED.match(s) or SYSTEM_ONLY.match(s))
+        assert bad == [], f"{binary.name} imports {bad}"
+
+
+@needs_swift
+def test_the_app_imports_only_what_its_reach_needs(real_builds):
+    symbols = imported(menubar.executable_path(real_builds[0]))
+    assert sorted(s for s in symbols if NEVER_IMPORTED.match(s)) == []
+    assert "_OBJC_CLASS_$_NSTask" in symbols                  # launchctl print, and that's all
 
 
 # --- the builder, with stand-in tools ------------------------------------------------------------
@@ -866,3 +986,199 @@ def test_status_publishes_the_app_source(hearth_home):
         snap = status.snapshot(config.load(), store)
     assert snap["app_source"] == menubar.source_hash()
     assert re.fullmatch(r"[0-9a-f]{12}", snap["app_source"])
+
+
+# --- from the review ---------------------------------------------------------------------------
+
+@needs_swift
+def test_a_run_that_died_shows_as_interrupted_just_as_hearth_status_says(harness, hearth_home):
+    install_plist(None)
+    with Store() as store:
+        store.record_run("nightly", "ok", {})
+    code = ("import os, signal\n"
+            "from hearth import config, runlock, status\n"
+            "from hearth.store import Store\n"
+            "with runlock.hold('manual') as held:\n"
+            "    with Store() as store:\n"
+            "        store.start_run('manual', pid=os.getpid())\n"
+            "        held.step('reading and triaging')\n"
+            "        status.refresh(config.load(), store)\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n")
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60)
+    assert proc.returncode == -9, proc.stderr
+    published = json.loads(status.status_path().read_text())
+    active = published["run"]["active"]
+    assert active["pid"] and published["run"]["interrupted"] == 0      # what the app reads
+    now = time.time()
+    alive = ask(harness, "alive", None, str(active["pid"]), str(active["since"]))
+    assert alive is False
+    [shown] = menu(harness, (published, {"now": now, "nightly_plist": True, "job_loaded": True,
+                                         "active_alive": alive}), tz=None)
+    with Store() as store:
+        fresh = status.snapshot(config.load(), store)
+    python = status.assess(fresh, True, now)
+    assert [w["id"] for w in shown["warnings"]] == [w["id"] for w in python] == ["interrupted"]
+    assert shown["icon"] == "attention"
+
+
+@needs_swift
+def test_a_run_counts_as_alive_only_in_its_own_process(harness):
+    before = time.time()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        since = time.time() + 1                          # the run began after its process
+        assert ask(harness, "alive", None, str(child.pid), str(since)) is True
+        assert ask(harness, "alive", None, str(child.pid)) is True
+        # The same pid, but the process started after the run did: a reused pid.
+        assert ask(harness, "alive", None, str(child.pid), str(before - 3600)) is False
+    finally:
+        child.kill()
+        child.wait()
+    assert ask(harness, "alive", None, str(child.pid), str(since)) is False    # gone
+    for pid in ("1", "0", "-5", "99999999999"):                                 # not ours
+        assert ask(harness, "alive", None, pid) is False
+    got = ask(harness, "running", [
+        {"active": {"origin": "nightly", "since": NOW - 3600}, "now": NOW},
+        {"active": {"origin": "nightly", "since": NOW - 25 * 3600}, "now": NOW},
+        {"active": {"origin": "nightly"}, "now": NOW}])
+    assert got == [None, False, False]      # no pid: believed for a day, then not
+
+
+def test_a_claimed_card_is_published_before_its_action_runs(hearth_home, tmp_path):
+    from hearth import cards
+
+    with Store() as store:
+        [card_id] = seed_cards(store, 1, expires_at=time.time() + 86400)
+        status.publish(config.load(), store)
+        seen = {}
+
+        class Peek(actions.Runner):
+            def write_note(self, name, body):
+                seen.update(json.loads(status.status_path().read_text()))
+                return "saved"
+
+        cards.fire(store, card_id, Peek(kb_dir=tmp_path))
+    assert [c["id"] for c in seen["claimed"]] == [card_id] and seen["cards"] == []
+    later = seen["claimed"][0]["claimed_at"] + 11 * 60
+    assert "card-stuck" in [w["id"] for w in status.assess(seen, True, later)]
+
+
+def _python_when(ts, now, tz):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(tz)
+    a, b = datetime.fromtimestamp(now, zone), datetime.fromtimestamp(ts, zone)
+    offset, at = (b.date() - a.date()).days, b.strftime("%H:%M")
+    if offset in (-1, 0, 1):
+        return f"{['Yesterday', 'Today', 'Tomorrow'][offset + 1]} {at}"
+    if -6 <= offset <= 6:
+        return b.strftime("%a ") + at
+    return f"{b.day} " + b.strftime("%b %H:%M" if b.year == a.year else "%b %Y")
+
+
+@needs_swift
+@pytest.mark.parametrize("tz, day", [
+    ("America/Santiago", "2026-09-06"), ("America/Havana", "2026-03-08"),
+    ("Asia/Beirut", "2027-03-28"), ("Atlantic/Azores", "2027-03-28"),
+    ("Europe/London", "2026-10-25"), ("Australia/Lord_Howe", "2026-10-04"),
+    ("Asia/Kolkata", "2026-12-31"),
+])
+def test_days_are_counted_right_when_the_clocks_change(harness, tz, day):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    noon = datetime.fromisoformat(f"{day}T12:00").replace(tzinfo=ZoneInfo(tz)).timestamp()
+    rng = random.Random(tz)
+    cases = [{"ts": noon + rng.uniform(-9, 9) * 86400, "now": noon + rng.uniform(-1.5, 1.5) * 86400}
+             for _ in range(300)]
+    got = ask(harness, "format", cases, tz=tz)
+    assert [g["when"] for g in got] == [_python_when(c["ts"], c["now"], tz) for c in cases]
+
+
+@needs_swift
+def test_the_next_run_is_tomorrow_even_on_a_day_without_a_midnight(harness, hearth_home):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    with Store() as store:
+        doc = good_doc(store, cards=0)
+    ten = datetime(2026, 9, 6, 10, 0, tzinfo=ZoneInfo("America/Santiago")).timestamp()
+    doc["run"]["last_success_at"] = doc["run"]["nightly_base_at"] = ten - 3600
+    [m] = menu(harness, (doc, healthy(now=ten)), tz="America/Santiago")
+    assert m["next"] == "Next nightly run: tomorrow 03:00 (on AC power)"
+
+
+def test_a_source_that_changes_during_the_build_is_not_recorded(tools, hearth_home, tmp_path):
+    root = copy_source(tmp_path)
+    menubar.install(runner=tools, root=root)
+    before, binary = menubar.installed_hash(), menubar.executable_path().read_bytes()
+
+    class PullMidBuild(FakeTools):
+        def __call__(self, args, **kw):
+            if str(args[0]) == menubar.SWIFTC:              # `git pull` lands during the compile
+                view = root / "UI" / "MenuView.swift"
+                view.write_text(view.read_text() + "\n// pulled\n")
+            return super().__call__(args, **kw)
+
+    with pytest.raises(menubar.AppError, match="changed while it was being built"):
+        menubar.install(force=True, runner=PullMidBuild(), root=root)
+    assert menubar.installed_hash() == before and menubar.executable_path().read_bytes() == binary
+    assert menubar.install(runner=tools, root=root).built
+    assert menubar.installed_hash() == menubar.source_hash(root)
+
+
+def test_damaged_plists_are_reported_not_raised(tools, hearth_home, monkeypatch):
+    menubar.install(runner=tools)
+    plist = menubar.bundle_path() / "Contents" / "Info.plist"
+    plist.write_bytes(plist.read_bytes()[: plist.stat().st_size // 2])
+    tools.verify = [1] * 10                   # a changed sealed file breaks the signature too
+    assert menubar.installed_hash() is None
+    assert menubar.app_status(runner=tools)["trusted"] is False
+    assert doctor.check_menubar(runner=tools).status == doctor.WARN
+    monkeypatch.setattr(subprocess, "run", tools)
+    assert cli.main(["app"]) == 1
+    nightly = scheduler.plist_path()
+    nightly.parent.mkdir(parents=True, exist_ok=True)
+    nightly.write_bytes(b"<?xml version='1.0'?><plist><dict><key>Label")
+    assert scheduler.status(runner=FakeLaunchctl())["installed"]
+    with Store() as store:
+        snap = status.snapshot(config.load(), store)
+    assert snap["schedule"]["installed"] and snap["schedule"]["hour"] is None
+
+
+def test_the_login_item_uses_absolute_paths_with_a_relative_hearth_home(hearth_home, monkeypatch):
+    monkeypatch.chdir(hearth_home)
+    monkeypatch.setenv("HEARTH_HOME", "relative")
+    data = menubar.build_agent()
+    paths = [data["ProgramArguments"][0], data["WorkingDirectory"], data["StandardOutPath"],
+             data["StandardErrorPath"], data["EnvironmentVariables"]["HEARTH_HOME"]]
+    assert all(os.path.isabs(p) for p in paths), paths
+    assert data["ProgramArguments"][0] == str(
+        hearth_home / "relative" / ".hearth" / "app" / "Hearth.app" / "Contents" / "MacOS"
+        / "HearthMenu")
+
+
+def test_install_problems_are_told_in_plain_words(tools, hearth_home, monkeypatch, capsys):
+    monkeypatch.setattr(subprocess, "run", tools)
+    launch_agents = agents.agents_dir()
+    launch_agents.mkdir(parents=True)
+    launch_agents.chmod(0o500)                    # left read-only by another installer, say
+    try:
+        assert cli.main(["app", "install"]) == 1
+    finally:
+        launch_agents.chmod(0o700)
+    err = capsys.readouterr().err
+    assert "Could not install the menu-bar app: Permission denied" in err and "Traceback" not in err
+
+
+def test_doctor_lists_the_app_and_one_broken_check_cannot_hide_the_rest(hearth_home, monkeypatch):
+    config.write_default()
+    monkeypatch.setattr(doctor, "check_ollama", lambda cfg: [])
+    monkeypatch.setattr(doctor, "check_power", lambda: doctor.Check("Power", doctor.OK, "ac"))
+    monkeypatch.setattr(doctor, "check_nightly", lambda cfg: 1 / 0)
+    checks = {c.name: c for c in doctor.run_all()}
+    assert checks["Menu-bar app"].status == doctor.OK
+    assert checks["Nightly run"].status == doctor.FAIL
+    assert "ZeroDivisionError" in checks["Nightly run"].detail
+    assert "Knowledge base" in checks

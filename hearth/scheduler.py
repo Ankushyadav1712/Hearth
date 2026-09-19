@@ -18,6 +18,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from . import agents, config
 
@@ -112,7 +113,9 @@ def status(runner=None, home: Path | None = None) -> dict:
     try:
         data = plistlib.loads(path.read_bytes())
         when = data.get("StartCalendarInterval", {})
-    except (OSError, ValueError):
+        if not isinstance(when, dict):
+            when = {}
+    except (OSError, ValueError, AttributeError, ExpatError):
         when = {}
     loaded = agents.loaded(LABEL, runner)
     return {

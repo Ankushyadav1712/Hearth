@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from . import __version__, config, runlock, scheduler
 from .store import Store
@@ -78,8 +79,8 @@ def _schedule(cfg: config.Config) -> dict:
             info["plist_mtime"] = path.stat().st_mtime
             when = plistlib.loads(path.read_bytes()).get("StartCalendarInterval", {})
             info["hour"], info["minute"] = when.get("Hour"), when.get("Minute")
-        except (OSError, ValueError, AttributeError):
-            pass
+        except (OSError, ValueError, AttributeError, ExpatError):
+            pass                                  # a damaged plist: installed, time unknown
     return info
 
 

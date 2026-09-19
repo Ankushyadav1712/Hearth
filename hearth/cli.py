@@ -627,7 +627,12 @@ def cmd_app(args: argparse.Namespace) -> int:
             print(f"Could not install the menu-bar app: {e}", file=sys.stderr)
             return 1
         except RuntimeError as e:                    # launchctl refused the login item
-            print(f"The app was built, but macOS wouldn't start it: {e}", file=sys.stderr)
+            print(f"The app is in place, but macOS wouldn't start it: {e}", file=sys.stderr)
+            return 1
+        except OSError as e:
+            where = f" ({e.filename})" if e.filename else ""
+            print(f"Could not install the menu-bar app: {e.strerror or e}{where}",
+                  file=sys.stderr)
             return 1
         print(("Built and installed" if done.built else "Already up to date")
               + f" in {done.seconds:.0f} s. Look for the flame in the menu bar.")

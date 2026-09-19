@@ -307,6 +307,13 @@ def run_all() -> list[Check]:
     checks += check_ollama(cfg)
     if (ocr_check := check_text_recognition(cfg)) is not None:
         checks.append(ocr_check)
-    checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_nightly(cfg),
-               check_menubar(), check_kb_dir(cfg)]
+    rest = [("Disk", check_disk), ("Full Disk Access", lambda: check_full_disk_access(cfg)),
+            ("Power", check_power), ("Nightly run", lambda: check_nightly(cfg)),
+            ("Menu-bar app", check_menubar), ("Knowledge base", lambda: check_kb_dir(cfg))]
+    for name, check in rest:
+        try:
+            checks.append(check())
+        except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
+            checks.append(Check(name, FAIL, f"this check itself failed ({type(e).__name__})",
+                                "Please report it."))
     return checks

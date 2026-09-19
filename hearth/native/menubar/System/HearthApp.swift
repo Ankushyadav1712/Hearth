@@ -97,8 +97,8 @@ final class AppModel: ObservableObject, MenuActions {
         live.now = Date().timeIntervalSince1970
         live.nightlyPlist = SafeFile.exists(paths.nightlyPlist)
         live.logMtime = SafeFile.modified(paths.nightlyLog)
-        if case .loaded(let doc) = load, let pid = doc.active?.pid {
-            live.activeAlive = processAlive(pid)
+        if case .loaded(let doc) = load, let active = doc.active {
+            live.activeAlive = Liveness.running(active, now: live.now)
         } else {
             live.activeAlive = nil
         }

@@ -6,7 +6,9 @@ enum Opener {
     /// Show the notes folder in a Finder window. Finder lists it, not the app, and selecting a
     /// folder never launches anything that is in it.
     static func revealFolder(_ path: String) {
-        guard path.hasPrefix("/") else { return }
+        guard MenuState.plainFolder(path) else { return }
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return }  // no links
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 

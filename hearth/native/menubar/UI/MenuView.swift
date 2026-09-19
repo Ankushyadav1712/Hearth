@@ -111,8 +111,9 @@ struct MenuView: View {
                 .foregroundStyle(.secondary)
         } else if state.cards.isEmpty {
             Text("No cards waiting.").font(.callout).foregroundStyle(.secondary)
-        } else if scrolls && state.cards.count > 3 {
-            ScrollView { cardList }.frame(maxHeight: 380)
+        } else if scrolls {
+            // Always: one card's details (a long email body, say) can be taller than the screen.
+            ScrollView { cardList }.frame(maxHeight: 420)
         } else {
             cardList
         }

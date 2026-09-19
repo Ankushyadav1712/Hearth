@@ -18,12 +18,18 @@ struct Clock {
         return formatter.string(from: Date(timeIntervalSince1970: ts))
     }
 
-    /// Whole days from `now`'s day to `ts`'s day (negative in the past).
+    /// Whole days from `now`'s day to `ts`'s day (negative in the past). Counted on the
+    /// calendar dates, not between instants: on a day whose midnight is skipped (DST starts at
+    /// 00:00 in Chile, Cuba, Lebanon...), the day is 23 hours long.
     func dayOffset(_ ts: Double, now: Double) -> Int {
         let calendar = self.calendar
-        let a = calendar.startOfDay(for: Date(timeIntervalSince1970: now))
-        let b = calendar.startOfDay(for: Date(timeIntervalSince1970: ts))
-        return calendar.dateComponents([.day], from: a, to: b).day ?? 0
+        let parts: Set<Calendar.Component> = [.year, .month, .day]
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        guard let a = utc.date(from: calendar.dateComponents(parts, from: Date(timeIntervalSince1970: now))),
+              let b = utc.date(from: calendar.dateComponents(parts, from: Date(timeIntervalSince1970: ts)))
+        else { return 0 }
+        return utc.dateComponents([.day], from: a, to: b).day ?? 0
     }
 
     /// "Today 03:02", "Yesterday 03:02", "Tomorrow 09:00", "Mon 03:02" within a week,

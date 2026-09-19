@@ -10,6 +10,8 @@ import Foundation
 //   harness menu    < cases     the MenuState for each {status, live}
 //   harness load    FILE...     what reading each file as status.json gives
 //   harness format  < cases     Clock.when and Clock.stamp for each {ts, now}
+//   harness running < cases     Liveness.running for each {active, now} (true/false/null)
+//   harness alive PID [SINCE]   whether that process could be a run that started at SINCE
 //
 // Times are formatted in the process's time zone (TZ), like Python's time.localtime.
 
@@ -178,7 +180,17 @@ case "format":
         let ts = item["ts"].number ?? 0, now = item["now"].number ?? 0
         return ["when": clock.when(ts, now: now), "stamp": nullable(clock.stamp(ts))]
     })
+case "running":
+    emit(JSON(readInput()).array.map { item -> Any in
+        nullable(ActiveRun(item["active"]).flatMap {
+            Liveness.running($0, now: item["now"].number ?? 0)
+        })
+    })
+case "alive":
+    let since = arguments.count > 3 ? Double(arguments[3]) : nil
+    emit(Liveness.processRuns(pid: Int(arguments.count > 2 ? arguments[2] : "") ?? 0,
+                              since: since))
 default:
-    print("usage: harness selftest | assess | clean | menu | load FILE... | format")
+    print("usage: harness selftest | assess | clean | menu | load FILE... | format | alive PID")
     exit(2)
 }

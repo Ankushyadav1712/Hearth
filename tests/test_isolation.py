@@ -108,6 +108,7 @@ def test_ordinary_programs_still_run_even_with_such_words_as_arguments():
     (None, ["/bin/zsh", "-lc", "true"], None),
     (None, "cd /tmp && PATH=/x LaunchCtl list; echo hi", "launchctl"),
     ("/usr/bin/pbcopy", ["copy"], "pbcopy"),
+    (None, ["/x/.hearth/app/Hearth.app/Contents/MacOS/HearthMenu"], "hearthmenu"),
 ])
 def test_what_is_refused(program, argv, expected):
     assert guard.refused(program, argv) == expected

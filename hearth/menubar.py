@@ -29,6 +29,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from . import __version__, agents, config
 
@@ -175,7 +176,7 @@ def installed_hash(bundle: Path | None = None) -> str | None:
         if not _private(path, stat.S_ISREG):
             return None
         value = plistlib.loads(path.read_bytes()).get("HearthSourceHash")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, ExpatError):
         return None
     return value if isinstance(value, str) else None
 
@@ -184,13 +185,16 @@ def signature(bundle: Path, runner=None) -> dict:
     """What codesign says about the app: its flags, its cdhash, and whether it has
     entitlements (it must not)."""
     run = runner or subprocess.run
-    info = run([CODESIGN, "-d", "--verbose=4", str(bundle)], capture_output=True, text=True,
-               timeout=TOOL_TIMEOUT)
+    try:
+        info = run([CODESIGN, "-d", "--verbose=4", str(bundle)], capture_output=True, text=True,
+                   timeout=TOOL_TIMEOUT)
+        ents = run([CODESIGN, "-d", "--entitlements", "-", "--xml", str(bundle)],
+                   capture_output=True, timeout=TOOL_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise AppError(f"couldn't read the app's signature: {type(e).__name__}") from e
     text = (info.stdout or "") + (info.stderr or "")
     found = re.search(r"flags=0x[0-9a-f]+\(([^)]*)\)", text)
     cdhash = re.search(r"^CDHash=([0-9a-f]+)$", text, re.M)
-    ents = run([CODESIGN, "-d", "--entitlements", "-", "--xml", str(bundle)], capture_output=True,
-               timeout=TOOL_TIMEOUT)
     return {"flags": found.group(1).split(",") if found else [],
             "cdhash": cdhash.group(1) if cdhash else None,
             "entitlements": bool((ents.stdout or b"").strip())}
@@ -251,6 +255,9 @@ def build(stage: Path, runner=None, root: Path | None = None) -> Path:
     """Compile, describe and sign the app in `stage` (a private, empty folder). Returns the
     bundle. Raises AppError; the caller removes the stage either way."""
     run = runner or subprocess.run
+    # Hashed before compiling and checked after: a source that changes during the build (a
+    # `git pull` landing mid-compile) must not be recorded as what the app was built from.
+    source = source_hash(root)
     bundle = stage / "Hearth.app"
     macos = bundle / "Contents" / "MacOS"
     macos.mkdir(parents=True)
@@ -271,8 +278,11 @@ def build(stage: Path, runner=None, root: Path | None = None) -> Path:
         raise AppError("couldn't build the menu-bar app: the compiler wrote nothing")
     os.chmod(executable, 0o755)
 
+    if source_hash(root) != source:
+        raise AppError("the app's source changed while it was being built; "
+                       "run `hearth app install` again")
     plist = bundle / "Contents" / "Info.plist"
-    plist.write_bytes(plistlib.dumps(info_plist(source_hash(root)), sort_keys=True))
+    plist.write_bytes(plistlib.dumps(info_plist(source), sort_keys=True))
     os.chmod(plist, 0o644)
 
     steps = [
@@ -335,18 +345,20 @@ def _remove_leftovers(folder: Path) -> None:
 
 def build_agent() -> dict:
     """The LaunchAgent that starts the app at login. KeepAlive only after a crash (so Quit
-    means quit, and a missing binary never loops), at most every 30 s; the GUI session only."""
+    means quit, and a missing binary never loops), at most every 30 s; the GUI session only.
+    Every path is absolute: launchd doesn't start jobs from your shell's folder."""
+    home = config.data_dir().absolute()
     data = {
         "Label": LABEL,
-        "ProgramArguments": [str(executable_path())],
+        "ProgramArguments": [str(home / "app" / "Hearth.app" / "Contents" / "MacOS" / EXECUTABLE)],
         "RunAtLoad": True,
         "KeepAlive": {"Crashed": True},
         "ThrottleInterval": 30,
         "LimitLoadToSessionType": "Aqua",
         "ProcessType": "Interactive",
-        "WorkingDirectory": str(config.data_dir()),
-        "StandardOutPath": str(log_path()),
-        "StandardErrorPath": str(log_path()),
+        "WorkingDirectory": str(home),
+        "StandardOutPath": str(home / "logs" / "menubar.log"),
+        "StandardErrorPath": str(home / "logs" / "menubar.log"),
     }
     if os.environ.get("HEARTH_HOME"):
         data["EnvironmentVariables"] = {"HEARTH_HOME": str(config.home_dir().absolute())}

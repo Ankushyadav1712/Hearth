@@ -17,9 +17,3 @@ enum InstanceLock {
         held = fd
     }
 }
-
-/// Is this process still there? Signal 0 checks without sending anything.
-func processAlive(_ pid: Int) -> Bool {
-    guard pid > 0, pid <= Int(Int32.max) else { return false }
-    return kill(pid_t(pid), 0) == 0 || errno == EPERM
-}

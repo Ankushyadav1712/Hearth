@@ -300,6 +300,9 @@ def fire(store: Store, card_id: int, runner: actions.Runner | None = None, *,
             if fresh is not None and fresh["status"] == "pending":
                 raise Changed("this card changed since you looked at it; look again")
             raise NotFireable(f"card {card_id} is already being run")
+        # Published before anything runs: if this process dies mid-action, the menu shows the
+        # card as claimed (and after 10 minutes, stuck), not as still waiting to be run.
+        status.refresh(None, store)
         try:
             result = actions.run(card["action_type"], card["params"], runner)
         except actions.ActionError as e:
