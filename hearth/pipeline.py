@@ -94,6 +94,11 @@ def ingest(
             sources_ok += 1
             if batch.notes:
                 notes[name] = list(batch.notes)
+            if batch.gone and (forgotten := forget(store, name, batch.gone)):
+                counters[f"{name}.forgotten"] += forgotten
+                notes.setdefault(name, []).append(
+                    f"{forgotten} item(s) that are gone (cancelled, or in a calendar you now "
+                    "skip) were removed from Hearth.")
             counters[f"{name}.read"] += len(batch.items)
             report(f"{name}: {len(batch.items)} item(s) to check", None, None)
 
@@ -148,6 +153,24 @@ def ingest(
                          {**counters, "errors": len(errors), "problems": errors,
                           **({"notes": notes} if notes else {})})
     return result
+
+
+def forget(store: Store, name: str, keys: list[str]) -> int:
+    """Remove the stored items a source says are gone, with what was built from them: pending
+    cards that cite them expire, and the overviews of the topics they belonged to (and the
+    index portrait) are written afresh from what's left at the next knowledge-base build.
+    Returns how many items were removed."""
+    rows = store.items_by_keys(name, list(keys))
+    if not rows:
+        return 0
+    resolve = topics.resolver(store)
+    touched = {resolve(t) for row in rows if row["verdict"] == "keep" for t in row["topics"]}
+    touched.discard("")
+    store.remove_items([row["id"] for row in rows])
+    store.expire_cards_citing([f"{name}:{row['id']}" for row in rows])
+    if touched:
+        store.clear_overviews(touched)
+    return len(rows)
 
 
 SOURCE_LABELS = {"files": "files", "notes": "Apple Notes", "imessage": "iMessage",

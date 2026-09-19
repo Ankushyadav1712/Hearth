@@ -251,6 +251,38 @@ class Store:
             "ORDER BY ts, id LIMIT ?", (after, limit))
         return [_item(r) for r in rows]
 
+    def items_by_keys(self, source: str, keys: list[str]) -> list[dict]:
+        found: list[dict] = []
+        for n in range(0, len(keys), 500):
+            part = keys[n:n + 500]
+            rows = self.conn.execute(
+                f"SELECT * FROM items WHERE source=? AND source_key IN ({','.join('?' * len(part))})",
+                (source, *part))
+            found += [_item(r) for r in rows]
+        return found
+
+    def remove_items(self, ids: list[int]) -> None:
+        with self.tx():
+            self.conn.executemany("DELETE FROM items WHERE id=?", [(i,) for i in ids])
+
+    def expire_cards_citing(self, sources: list[str]) -> int:
+        """Expire pending cards that cite any of these items ("source:id")."""
+        wanted = set(sources)
+        rows = self.conn.execute("SELECT id, sources FROM cards WHERE status='pending'").fetchall()
+        stale = [r["id"] for r in rows if wanted & set(json.loads(r["sources"] or "[]"))]
+        with self.tx():
+            self.conn.executemany("UPDATE cards SET status='expired' WHERE id=?",
+                                  [(i,) for i in stale])
+        return len(stale)
+
+    def clear_overviews(self, topic_names: set[str], index: str = "README.md") -> None:
+        """Forget the written overviews of these topics and the index portrait, so the next
+        knowledge-base build writes them afresh from the current entries only."""
+        with self.tx():
+            self.conn.executemany("UPDATE kb_notes SET overview=NULL WHERE kind='topic' AND name=?",
+                                  [(n,) for n in topic_names])
+            self.conn.execute("UPDATE kb_notes SET overview=NULL WHERE path=?", (index,))
+
     def mark_in_kb(self, ids: list[int]) -> None:
         with self.tx():
             self.conn.executemany("UPDATE items SET in_kb=1 WHERE id=?", [(i,) for i in ids])

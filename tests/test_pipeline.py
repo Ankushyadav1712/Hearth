@@ -24,7 +24,8 @@ class ListSource(sources.Source):
         self.seen_cursors.append(cursor)
         if self.error:
             raise self.error
-        return Batch(list(self.items), self.cursor, list(getattr(self, "notes", [])))
+        return Batch(list(self.items), self.cursor, list(getattr(self, "notes", [])),
+                     gone=list(getattr(self, "gone", [])))
 
 
 def mk(key, text="text", source="files"):
@@ -305,3 +306,39 @@ def test_source_notes_reach_the_summary_and_the_run_log(store):
     assert lines[-1] == "images: 3 image(s) are only in iCloud, so they were left there."
     [row] = store.recent("runs", 1)
     assert json.loads(row["counters"])["notes"] == {"images": src.notes}
+
+
+def dated(key, ts, text="text", source="calendar"):
+    return Item(source, key, "event", key, text, ts)
+
+
+def test_items_a_source_says_are_gone_are_forgotten_with_what_was_built_on_them(store):
+    first = ListSource("calendar", [dated("stays", 150), dated("cancelled", 160),
+                                    dated("old-holiday", 5)], cursor=None)
+    run(store, {"calendar": first}, FakeModel(keep(topics=["Garden"]), keep(topics=["Garden"]),
+                                              keep(topics=["Garden"])))
+    ids = {i["source_key"]: i["id"] for i in store.kept_items()}
+    store.save_kb_note("Topics/Garden.md", "topic", "Garden", "Mentions the cancelled thing.")
+    store.save_kb_note("README.md", "index", "index", "A portrait that mentions it too.")
+    store.add_card(title="Prepare", why="w", action_type="create_note", params={},
+                   sources=[f"calendar:{ids['cancelled']}"], fingerprint="f1")
+    store.add_card(title="Other", why="w", action_type="create_note", params={},
+                   sources=[f"calendar:{ids['stays']}"], fingerprint="f2")
+    second = ListSource("calendar", [dated("stays", 150)], cursor=None)
+    second.gone = ["cancelled", "old-holiday", "never-stored"]     # any date
+    result = run(store, {"calendar": second}, FakeModel())
+    assert {i["source_key"] for i in store.kept_items()} == {"stays"}
+    assert result.counters["calendar.forgotten"] == 2
+    assert result.notes["calendar"] == ["2 item(s) that are gone (cancelled, or in a calendar "
+                                        "you now skip) were removed from Hearth."]
+    assert {c["title"] for c in store.list_cards("pending")} == {"Other"}
+    assert store.kb_note("Topics/Garden.md")["overview"] is None      # written afresh
+    assert store.kb_note("README.md")["overview"] is None
+
+
+def test_a_short_read_forgets_nothing(store):
+    """Only what the source says is gone is removed, never what a read didn't return."""
+    run(store, {"calendar": ListSource("calendar", [dated("a", 150)], cursor=None)},
+        FakeModel(keep()))
+    run(store, {"calendar": ListSource("calendar", [], cursor=None)}, FakeModel())
+    assert [i["source_key"] for i in store.kept_items()] == ["a"]

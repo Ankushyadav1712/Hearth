@@ -98,7 +98,7 @@ run them, read your notes, and see every log.
 | `notes` | Apple Notes (skips locked and deleted notes) | Full Disk Access |
 | `imessage` | Messages — **only the chats you list** | Full Disk Access |
 | `whatsapp` | WhatsApp desktop — **only the chats you list** | usually nothing |
-| `calendar` | Calendar events from the last 30 and next 60 days; a repeating event is one item | Full Disk Access |
+| `calendar` | Calendar events from the last 30 and next 60 days; a repeating event is one item. Calendars you subscribed to in the Calendar app, such as Apple's holiday calendars, are skipped unless you set `include_subscribed = true` (holiday or sports calendars added inside a Google, Outlook/Exchange or other account are still read); cancelled events and those in skipped calendars leave Hearth | Full Disk Access |
 | `reminders` | open reminders, and ones completed in the last 30 days | Full Disk Access |
 | `mail` | Apple Mail from the last 30 days (skips Junk, Trash and Drafts) — needs an account in the Mail app | Full Disk Access |
 | `images` | screenshots and photos of documents in chosen folders: text read on your Mac by Apple's Vision; images with little text described by the local image model | Apple's Command Line Tools; optionally `gemma3:4b` |

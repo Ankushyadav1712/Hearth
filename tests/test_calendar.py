@@ -48,7 +48,8 @@ def now():
 SCHEMA = """
     CREATE TABLE Store (ROWID INTEGER PRIMARY KEY, name TEXT, type INTEGER, disabled INTEGER);
     CREATE TABLE Calendar (ROWID INTEGER PRIMARY KEY, title TEXT, type INTEGER, flags INTEGER,
-        UUID TEXT, store_id INTEGER, self_identity_email TEXT, owner_identity_email TEXT);
+        UUID TEXT, store_id INTEGER, self_identity_email TEXT, owner_identity_email TEXT,
+        subcal_url TEXT);
     CREATE TABLE CalendarItem (ROWID INTEGER PRIMARY KEY, summary TEXT, location_id INTEGER,
         description TEXT, start_date REAL, start_tz TEXT, end_date REAL, end_tz TEXT,
         all_day INTEGER, calendar_id INTEGER, orig_item_id INTEGER, orig_date REAL,
@@ -82,14 +83,14 @@ def make_calendar(path: Path, events=(), *, cache=(), people=(), identities=(), 
     conn.executescript(SCHEMA)
     for s in [{"id": 1}, {"id": 2, "disabled": 1}] if stores is None else stores:
         conn.execute("INSERT INTO Store (ROWID, name, type, disabled) VALUES (?,?,?,?)",
-                     (s["id"], "Account", 2, s.get("disabled", 0)))
+                     (s["id"], "Account", s.get("type", 2), s.get("disabled", 0)))
     default = [{"id": 1, "title": "Work"}, {"id": 2, "title": "Old", "store": 2}]
     for c in default if calendars is None else calendars:
         conn.execute(
             "INSERT INTO Calendar (ROWID, title, type, flags, UUID, store_id, "
-            "self_identity_email) VALUES (?,?,?,?,?,?,?)",
+            "self_identity_email, subcal_url) VALUES (?,?,?,?,?,?,?,?)",
             (c["id"], c.get("title"), None, 0, f"cal-{c['id']}", c.get("store", 1),
-             c.get("self_email", "mailto:me@example.com")))
+             c.get("self_email", "mailto:me@example.com"), c.get("subcal_url")))
     for e in events:
         conn.execute(
             "INSERT INTO CalendarItem (ROWID, summary, location_id, description, start_date, "
@@ -140,8 +141,9 @@ def occurrence(event_id, start, minutes=60, **kw) -> dict:
     return {"event": event_id, "date": apple(start), "end": apple(start + minutes * 60), **kw}
 
 
-def read(db, now, days=30, days_ahead=60):
-    cfg = config.SourceConfig(days=days, days_ahead=days_ahead)
+def read(db, now, days=30, days_ahead=60, include_subscribed=False):
+    cfg = config.SourceConfig(days=days, days_ahead=days_ahead,
+                              include_subscribed=include_subscribed)
     return calendar.CalendarSource(cfg, path=db, now=now).read(None).items
 
 
@@ -463,6 +465,173 @@ def test_skips_hidden_cancelled_tasks_empty_disabled_and_placeholders(tmp_path, 
     assert items["uid-8"].text.endswith("Notes: Call the plumber")
     assert items["uid-10"].meta["calendar"] == ""
     assert "Calendar:" not in items["uid-10"].text
+
+
+def test_subscribed_calendars_are_skipped_unless_asked_for(tmp_path, now):
+    """Holidays and sports fixtures come from calendars someone else publishes: skipped by
+    default. Both markers count: a subscription URL (a subscription kept in iCloud) and the
+    account that holds subscriptions (one kept on the Mac)."""
+    at = now + DAY
+    db = make_calendar(
+        tmp_path / "c.db",
+        [timed(1, at, summary="Dentist"), timed(2, at, summary="Diwali", calendar=2),
+         timed(3, at, summary="Match day", calendar=3), timed(4, at, summary="Standup",
+                                                               calendar=99)],
+        stores=[{"id": 1}, {"id": 2, "type": calendar.SUBSCRIBED_STORE}],
+        calendars=[{"id": 1, "title": "Home"},
+                   {"id": 2, "title": "Holidays in India", "store": 2,
+                    "subcal_url": "webcal://example.com/holidays.ics"},
+                   {"id": 3, "title": "Fixtures", "subcal_url": "https://example.com/f.ics"}])
+    assert {i.title for i in read(db, now)} == {"Dentist", "Standup"}
+    assert {i.title for i in read(db, now, include_subscribed=True)} == \
+        {"Dentist", "Diwali", "Match day", "Standup"}
+
+
+def test_subscription_markers_are_optional_columns(tmp_path, now):
+    """A database without subcal_url or Store.type (older macOS) still reads everything."""
+    db = make_calendar(tmp_path / "c.db", [timed(1, now + DAY, summary="Dentist")])
+    conn = sqlite3.connect(db)
+    conn.executescript("ALTER TABLE Calendar DROP COLUMN subcal_url;"
+                       "ALTER TABLE Store DROP COLUMN type;")
+    conn.commit()
+    conn.close()
+    assert [i.title for i in read(db, now)] == ["Dentist"]
+
+
+def test_subscribed_setting_defaults_to_off_and_is_in_the_default_config():
+    assert config.SourceConfig().include_subscribed is False
+    assert "include_subscribed = false" in config.DEFAULT_CONFIG
+    assert config.Config().source("calendar").include_subscribed is False
+
+
+HOLIDAYS = [{"id": 1, "title": "Home"},
+            {"id": 2, "title": "Holidays", "store": 1, "subcal_url": "webcal://example.com/h.ics"}]
+
+
+def gone(db, now, include_subscribed=False):
+    cfg = config.SourceConfig(days=30, days_ahead=60, include_subscribed=include_subscribed)
+    return calendar.CalendarSource(cfg, path=db, now=now).read(None).gone
+
+
+def test_gone_means_cancelled_or_in_a_skipped_calendar_at_any_date(tmp_path, now):
+    db = make_calendar(tmp_path / "c.db", [
+        timed(1, now + DAY, summary="Dentist"),
+        timed(2, now - 400 * DAY, summary="Cancelled long ago", status=3),
+        timed(3, now + DAY, summary="Cancelled soon", status=3),
+        timed(4, now - 400 * DAY, summary="Old holiday", calendar=2),
+        timed(5, now + DAY, summary="Holiday", calendar=2),
+        timed(6, now + 2 * DAY, summary="Moved one", orig=1, orig_date=now, status=3),
+    ], calendars=HOLIDAYS, stores=[{"id": 1}])
+    assert gone(db, now) == ["uid-2", "uid-3", "uid-4", "uid-5"]
+    assert gone(db, now, include_subscribed=True) == ["uid-2", "uid-3"]
+
+
+def test_a_uid_shared_with_a_live_event_is_not_gone(tmp_path, now):
+    db = make_calendar(tmp_path / "c.db", [
+        timed(1, now + DAY, summary="Planning", uid="same"),
+        timed(2, now + DAY, summary="Planning (holiday copy)", uid="same", calendar=2),
+    ], calendars=HOLIDAYS, stores=[{"id": 1}])
+    items = read(db, now)
+    assert [i.key for i in items] == ["same"]
+    assert gone(db, now) == ["same#2"]
+
+
+def test_a_cancelled_occurrence_shown_on_its_own_is_gone(tmp_path, now):
+    """An invitation to one occurrence of someone else's series (its master is a placeholder),
+    or a moved occurrence of a hidden series, is its own item; cancelling it makes it gone."""
+    moved_from, invited_for = local(2026, 10, 5, 10), local(2026, 10, 7, 15)
+    rows = [
+        timed(1, local(2026, 1, 5, 10), uid="M", recurring=1, hidden=1),
+        timed(2, local(2026, 10, 6, 15), summary="Moved", uid="M", orig=1,
+              orig_date=apple(moved_from), status=3),
+        timed(3, invited_for, summary="Invited once", uid="P", orig=4,
+              orig_date=apple(invited_for), status=3),
+        timed(4, invited_for, uid="P", recurring=1, phantom=1),
+        timed(5, now + DAY, summary="Series", uid="S", recurring=1),
+        timed(6, now + 2 * DAY, summary="One moved", uid="S", orig=5, orig_date=apple(now),
+              status=3),                                 # its series is still read: not gone
+    ]
+    db = make_calendar(tmp_path / "c.db", rows)
+    assert gone(db, now) == sorted([f"M:{int(apple(moved_from))}",
+                                    f"P:{int(apple(invited_for))}"])
+
+
+def test_events_without_a_uid_are_never_reported_gone(tmp_path, now):
+    """Their key is the row number, which a resync can hand to another event."""
+    db = make_calendar(tmp_path / "c.db", [timed(1, now + DAY, uid="", status=3)])
+    assert gone(db, now) == []
+
+
+def test_a_shared_uid_is_remembered_so_a_missing_live_copy_is_never_forgotten(tmp_path, now):
+    """The reviewer's case: the user's event and a subscribed copy share a UID. One night the
+    user's account is resyncing and its copy is missing: the subscribed copy would then take
+    over the bare key and the live event would be removed. The shared UID is remembered."""
+    from hearth.store import Store
+    from test_triage import FakeModel, keep
+    live = timed(1, now - 25 * DAY, summary="Planning", uid="same")
+    copy = timed(2, now - 25 * DAY, summary="Planning (feed)", uid="same", calendar=2)
+    db = make_calendar(tmp_path / "c.db", [live, copy], calendars=HOLIDAYS, stores=[{"id": 1}])
+    with Store() as store:
+        first = run_calendar(store, db, now, model=FakeModel(keep()))
+        assert [i["source_key"] for i in store.kept_items()] == ["same"]
+        assert "same" in store.get_pointer("calendar") and first.counters["calendar.forgotten"] == 0
+        db.unlink()
+        make_calendar(db, [copy], calendars=HOLIDAYS, stores=[{"id": 1}])   # live copy missing
+        second = run_calendar(store, db, now + DAY)
+        assert [i["source_key"] for i in store.kept_items()] == ["same"]
+        assert second.counters["calendar.forgotten"] == 0
+    # Without the memory (a first run on such a night) the bare key would be reported:
+    assert gone(db, now + DAY) == ["same"]
+
+
+def run_calendar(store, db, now, include_subscribed=False, model=None):
+    from hearth import pipeline
+    from test_triage import FakeModel
+    src = calendar.CalendarSource(config.SourceConfig(days=30, days_ahead=60,
+                                                      include_subscribed=include_subscribed),
+                                  path=db, now=now)
+    return pipeline.ingest(config.load(), store, model or FakeModel(),
+                           source_map={"calendar": src})
+
+
+def test_an_empty_or_rebuilding_calendar_forgets_nothing(tmp_path, now):
+    """The reviewers' cases: a night with no events at all (an iCloud sign-out, a resync), and
+    one where the occurrence cache is being rebuilt, must not remove anything."""
+    from hearth.store import Store
+    from test_triage import FakeModel, keep
+    events = [timed(1, now - 28 * DAY, summary="Old"), timed(2, now + 5 * DAY, summary="Dentist"),
+              timed(3, now - 100 * DAY, summary="Standup", recurring=1)]
+    cache = [occurrence(3, now - d * DAY) for d in range(0, 30, 7)] + [occurrence(2, now + 5 * DAY)]
+    db = make_calendar(tmp_path / "c.db", events, cache=cache)
+    with Store() as store:
+        run_calendar(store, db, now, model=FakeModel(*[keep()] * 3))
+        assert len(store.kept_items()) == 3
+        db.unlink()
+        make_calendar(db, [])                                        # nothing there tonight
+        run_calendar(store, db, now + DAY)
+        db.unlink()
+        make_calendar(db, events)                                    # cache being rebuilt
+        run_calendar(store, db, now + 2 * DAY)
+        assert len(store.kept_items()) == 3
+
+
+def test_skipping_holidays_and_cancelling_remove_them_from_hearth(tmp_path, now):
+    from hearth.store import Store
+    from test_triage import FakeModel, keep
+    events = [timed(1, now + DAY, summary="Dentist"), timed(2, now + 2 * DAY, summary="Lunch"),
+              timed(3, now + DAY, summary="Diwali", calendar=2),
+              timed(4, now - 20 * DAY, summary="Last month's holiday", calendar=2)]
+    db = make_calendar(tmp_path / "c.db", events, calendars=HOLIDAYS, stores=[{"id": 1}])
+    with Store() as store:
+        run_calendar(store, db, now, include_subscribed=True, model=FakeModel(*[keep()] * 4))
+        assert len(store.kept_items()) == 4
+        db.unlink()
+        events[1]["status"] = 3                                      # Lunch cancelled
+        make_calendar(db, events, calendars=HOLIDAYS, stores=[{"id": 1}])
+        later = now + 60 * DAY                                       # the old holiday is history
+        result = run_calendar(store, db, later)
+        assert [i["source_key"] for i in store.kept_items()] == ["uid-1"]
+        assert result.counters["calendar.forgotten"] == 3
 
 
 # --- people ---------------------------------------------------------------------------------

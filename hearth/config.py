@@ -84,6 +84,7 @@ days = 90
 enabled = false
 days = 30                       # past days to read
 days_ahead = 60                 # upcoming days to read
+include_subscribed = false      # calendars subscribed to in Calendar (e.g. holidays): true reads them
 
 [sources.reminders]
 enabled = false
@@ -148,6 +149,7 @@ class SourceConfig:
     max_files_per_run: int = 500
     days_ahead: int = 60
     max_items: int = 300
+    include_subscribed: bool = False    # calendar: also read subscribed calendars
 
 
 @dataclass
