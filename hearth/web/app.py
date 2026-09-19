@@ -105,13 +105,14 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             name = card["action_type"]
             card["title"] = actions.clean_text(card["title"] or "")
             card["why"] = actions.clean_text(card["why"] or "")
+            card["confirm"] = cards.confirm_digest(card, runner)     # of what is stored
             card["preview"] = actions.preview(name, card["params"])
+            card["params"] = actions.shown(name, card["params"])      # as it will run
             card["fields"] = [f.name for f in actions.get(name).fields]
             card["verb"] = actions.verb(name)
             card["consequence"] = actions.consequence(name, card["params"], runner)
             card["link_host"] = (actions.link_host(card["params"].get("url", ""))
                                  if name == "open_url" else None)
-            card["confirm"] = cards.confirm_digest(card, runner)
             out.append(card)
         return out
 
@@ -141,12 +142,21 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
         return {"ok": True}
 
     @app.patch("/api/cards/{card_id}")
-    async def api_edit(card_id: int, request: Request, _=api, s: Store = Depends(store)):
+    async def api_edit(card_id: int, request: Request, expect: str = "", _=api,
+                       s: Store = Depends(store)):
         body = await request.json()
         if not isinstance(body, dict):
             return JSONResponse({"ok": False, "error": "expected an object"}, status_code=400)
+        if not expect:
+            # An edit lands only on the card the page was showing, never on a newer one.
+            return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
+                                status_code=400)
         try:
-            params = cards.edit(s, card_id, {k: str(v) for k, v in body.items()})
+            params = cards.edit(s, card_id, {k: str(v) for k, v in body.items()},
+                                expect=expect, runner=actions.Runner.from_config(cfg))
+        except cards.Changed as e:
+            return JSONResponse({"ok": False, "error": str(e), "changed": True},
+                                status_code=409)
         except (actions.ActionError, cards.NotFireable) as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
         card = s.get_card(card_id)

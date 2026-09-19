@@ -322,11 +322,15 @@ def cmd_cards(args: argparse.Namespace) -> int:
             return 2
 
         if args.action == "show":
-            _show_card(card, detail=True)
+            _show_card(card, detail=True, runner=actions.Runner.from_config(cfg))
             return 0
 
         if args.action == "dismiss":
-            cards.dismiss(store, args.id)
+            try:
+                cards.dismiss(store, args.id)
+            except cards.NotFireable as e:
+                print(f"Cannot dismiss card {args.id}: {e}", file=sys.stderr)
+                return 1
             print(f"Dismissed card {args.id}.")
             return 0
 
@@ -343,7 +347,8 @@ def cmd_cards(args: argparse.Namespace) -> int:
             except (actions.ActionError, cards.NotFireable) as e:
                 print(f"Cannot change card {args.id}: {e}", file=sys.stderr)
                 return 1
-            _show_card(store.get_card(args.id), detail=True)
+            _show_card(store.get_card(args.id), detail=True,
+                       runner=actions.Runner.from_config(cfg))
             return 0
 
         # fire: what runs is exactly what was shown here, or nothing

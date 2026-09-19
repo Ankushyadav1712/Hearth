@@ -153,8 +153,8 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
             "interrupted_at": max((r["started_at"] for r in stale), default=None),
         },
         "attention": attention,
+        "cards": _cards(cfg, store),      # before the counts: listing marks expired cards
         "counts": store.counts(),
-        "cards": _cards(cfg, store),
     }
 
 

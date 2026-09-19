@@ -15,6 +15,7 @@ Design rules, all enforced here rather than in a prompt:
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import subprocess
 import time
@@ -47,22 +48,49 @@ class Field:
     help: str = ""
 
 
-# Characters that change how text looks without being visible: bidi overrides and isolates
-# (which can reverse a file name or a link), zero-width spaces, BOM, line and paragraph
-# separators. Private-use characters render as nothing or as something unpredictable. Kept:
-# the zero-width joiners (U+200C, U+200D) that emoji sequences and scripts like Hindi need.
-_INVISIBLE = frozenset(chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A),
-                                        0x200E, 0x200F, 0x061C, 0x200B, 0xFEFF, 0x2028,
-                                        0x2029))
+# What a card may contain is what the user can see. Removed:
+#   - every format character (category Cf): bidi overrides and isolates (which can reverse a
+#     file name or a link), zero-width spaces, word joiners, BOM, soft hyphens, interlinear
+#     annotations, and the invisible "tag" characters that can smuggle a whole hidden sentence
+#     into a clipboard or a draft. Kept: the joiners U+200C/U+200D that emoji sequences and
+#     scripts like Hindi need;
+#   - controls (C0 and C1, newlines kept), line/paragraph separators, surrogates, private use;
+#   - characters that look like nothing: Hangul fillers, the blank Braille pattern, the
+#     combining grapheme joiner, Khmer inherent vowels;
+#   - variation selectors that don't directly follow a visible character (runs of them can
+#     carry hidden data), and the supplementary selectors VS17-VS256 entirely.
+_KEEP_FORMAT = frozenset("\u200c\u200d")
+_BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800\u034f\u17b4\u17b5")
+_DROP_CATEGORIES = frozenset({"Cf", "Cc", "Cs", "Co", "Zl", "Zp"})
+
+
+def _selector(c: str) -> bool:
+    return "\ufe00" <= c <= "\ufe0f"
 
 
 def clean_text(value: str) -> str:
-    """Text as it will be shown and used: no control characters (newlines kept), no invisible
-    or direction-changing characters, no private-use characters. Never raises."""
-    value = value.replace("\r", "")
-    return "".join(c for c in value
-                   if (c == "\n" or c >= " ") and c != "\x7f" and c not in _INVISIBLE
-                   and unicodedata.category(c) != "Co")
+    """Text as it will be shown and used, with nothing in it the user can't see. Never raises."""
+    out: list[str] = []
+    for c in value:
+        if c == "\n":
+            out.append(c)
+            continue
+        if c in _BLANK or "\U000e0100" <= c <= "\U000e01ef":
+            continue
+        if unicodedata.category(c) in _DROP_CATEGORIES and c not in _KEEP_FORMAT:
+            continue
+        if _selector(c) and not (out and _takes_selector(out[-1])):
+            continue
+        out.append(c)
+    return "".join(out)
+
+
+def _takes_selector(c: str) -> bool:
+    """Can a variation selector follow this character and mean something? Symbols and emoji
+    (❤️), digits and # * (keycaps like 1️⃣), CJK ideographs. Not letters, spaces or another
+    selector, where it would only be hidden data."""
+    return (unicodedata.category(c)[0] == "S" or c.isdigit() or c in "#*"
+            or "\u2e80" <= c <= "\u9fff" or "\U00020000" <= c <= "\U0003134f")
 
 
 def _text(value, max_len: int) -> str:
@@ -77,7 +105,8 @@ def _text(value, max_len: int) -> str:
 
 
 EMAIL_RE = re.compile(r"\A[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\Z")
-DATETIME_RE = re.compile(r"\A(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?\Z")
+# ASCII digits only: \d would also accept, say, Bengali ৪ (four), which looks like 8.
+DATETIME_RE = re.compile(r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]([0-9]{2}):([0-9]{2}))?\Z")
 
 
 def parse_datetime(value: str) -> tuple[int, int, int, int, int]:
@@ -115,12 +144,12 @@ def _validate_field(f: Field, value):
         url = _text(value, 2000)
         if not url.lower().startswith("https://"):
             raise ActionError("only https:// links are allowed")
-        if re.search(r"[\s<>\"']", url):
+        if re.search(r"[\s<>\"'\\]", url):
             raise ActionError("link contains invalid characters")
         return _ascii_host(url)
     if f.kind == "datetime":
-        parse_datetime(value)
-        return value.strip()
+        # Stored and shown in full, so a date alone reads as the 09:00 it will run at.
+        return "%04d-%02d-%02d %02d:%02d" % parse_datetime(value)
     if f.kind == "number":
         try:
             number = int(str(value).strip())
@@ -151,19 +180,42 @@ def _ascii_host(url: str) -> str:
     if parts.username is not None or parts.password is not None:
         # https://apple.com@evil.example goes to evil.example.
         raise ActionError("links with a user name in them aren't allowed")
-    try:
-        ascii_host = host.encode("idna").decode("ascii")
-    except (UnicodeError, ValueError):
-        raise ActionError("the link's host isn't a valid name") from None
+    if "%" in parts.netloc:
+        # A browser decodes %2E to "." and %D0%B0 to "а": the host shown would not be the host
+        # visited.
+        raise ActionError("links with an encoded host aren't allowed")
+    ascii_host = _plain_host(host)
     netloc = ascii_host + (f":{port}" if port is not None else "")
     return urlunsplit((parts.scheme.lower(), netloc, parts.path, parts.query, parts.fragment))
+
+
+def _plain_host(host: str) -> str:
+    """The host as a browser resolves it: a name in lower-case punycode, a dotted IPv4 address
+    or a bracketed IPv6 one. Other number forms (2130706433, 0x7f.1, 010.0.0.1) are refused:
+    browsers read them as addresses that look nothing like what is written."""
+    if ":" in host:
+        try:
+            return f"[{ipaddress.IPv6Address(host).compressed}]"
+        except ValueError:
+            raise ActionError("the link's host isn't a valid address") from None
+    last = host.rstrip(".").rsplit(".", 1)[-1]
+    if last.isdigit() or last.lower().startswith("0x"):
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ActionError("the link's host isn't a plain IP address or name") from None
+        return str(address)
+    try:
+        return host.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError):
+        raise ActionError("the link's host isn't a valid name") from None
 
 
 def link_host(url: str) -> str | None:
     """The host a link goes to, as the browser will see it (None if it isn't a valid link)."""
     try:
-        return urlsplit(_ascii_host(url)).hostname
-    except ActionError:
+        return _plain_host(urlsplit(_ascii_host(url)).hostname or "")
+    except (ActionError, ValueError):
         return None
 
 
@@ -472,15 +524,19 @@ def validate(name: str, params) -> dict:
     return get(name).validate(params)
 
 
+def shown(name: str, params: dict) -> dict:
+    """The parameters as they will run (validated and cleaned), for display. A card that would
+    be refused is still shown, with invisible characters removed."""
+    try:
+        return validate(name, params)
+    except ActionError:
+        return {k: [clean_text(x) for x in v if isinstance(x, str)] if isinstance(v, list)
+                else clean_text(v) if isinstance(v, str) else v for k, v in params.items()}
+
+
 def preview(name: str, params: dict) -> list[str]:
     """What the card will do, line by line, cleaned the same way firing would clean it."""
-    try:
-        shown = validate(name, params)
-    except ActionError:
-        # Shown anyway (it will be refused if fired), with invisible characters removed.
-        shown = {k: [clean_text(x) for x in v if isinstance(x, str)] if isinstance(v, list)
-                 else clean_text(v) if isinstance(v, str) else v for k, v in params.items()}
-    return get(name).preview(shown)
+    return get(name).preview(shown(name, params))
 
 
 VERBS = {"create_reminder": "Create reminder", "create_calendar_event": "Add to Calendar",
@@ -508,9 +564,10 @@ def consequence(name: str, params: dict, runner: "Runner | None" = None) -> str:
         return (f"Adds an event to your calendar on {p['start']} for {p.get('minutes', '60')} "
                 "minutes. Nobody is invited.")
     if name == "draft_email":
+        runner = runner or Runner.from_config(config.load())   # where drafts really go
         n = len(p["to"])
         who = f"{n} recipient{'s' if n != 1 else ''}"
-        if runner is not None and runner.email == "gmail":
+        if runner.email == "gmail":
             url = gmail_compose_url(p["to"], p["subject"], p["body"], runner.gmail_account)
             extra = ("" if len(url) <= GMAIL_MAX_URL else
                      " The body is too long for a link, so it goes to your clipboard instead.")

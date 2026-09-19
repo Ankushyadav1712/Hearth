@@ -266,7 +266,7 @@ def confirm_digest(card: dict, runner: actions.Runner | None = None) -> str:
         runner = runner or actions.Runner()
         route = [runner.email, runner.gmail_account]
     blob = json.dumps([card["id"], card["action_type"], card["params"], route],
-                      sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                      sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -327,14 +327,19 @@ def dismiss(store: Store, card_id: int) -> None:
         status.refresh(None, store)
 
 
-def edit(store: Store, card_id: int, changes: dict[str, str]) -> dict:
-    """Change a pending card's parameters; the result must still validate."""
+def edit(store: Store, card_id: int, changes: dict[str, str], *,
+         expect: str | None = None, runner: actions.Runner | None = None) -> dict:
+    """Change a pending card's parameters; the result must still validate. With `expect`
+    (the digest of the card the editor was showing), a card changed meanwhile is refused, so
+    an edit never lands on top of changes the editor never saw."""
     try:
         card = store.get_card(card_id)
         if card is None:
             raise NotFireable(f"no card {card_id}")
         if card["status"] != "pending":
             raise NotFireable(f"card {card_id} is {card['status']}, not pending")
+        if expect is not None and expect != confirm_digest(card, runner):
+            raise Changed("this card changed since you looked at it; look again")
         params = dict(card["params"])
         for key, value in changes.items():
             if value == "":

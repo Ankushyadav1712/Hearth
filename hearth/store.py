@@ -445,11 +445,13 @@ class Store:
                 (status, result, card_id))
 
     def dismiss_card(self, card_id: int, stuck_after: float) -> bool:
-        """Dismiss a pending card, or one claimed for firing longer ago than `stuck_after`
-        seconds that never finished (the process died mid-fire)."""
+        """Dismiss a card that is waiting, failed or expired, or one claimed for firing longer
+        ago than `stuck_after` seconds that never finished (the process died mid-fire). Never
+        one that is running or done."""
         with self.tx():
             cur = self.conn.execute(
-                "UPDATE cards SET status='dismissed' WHERE id=? AND (status='pending' OR "
+                "UPDATE cards SET status='dismissed' WHERE id=? AND "
+                "(status IN ('pending', 'failed', 'expired') OR "
                 "(status='approved' AND COALESCE(claimed_at, 0) < ?))",
                 (card_id, time.time() - stuck_after))
         return cur.rowcount == 1
@@ -549,7 +551,11 @@ class Store:
 
     def counts(self) -> dict[str, int]:
         one = lambda sql: self.conn.execute(sql).fetchone()[0]  # noqa: E731
-        return {"cards": one("SELECT COUNT(*) FROM cards WHERE status='pending'"),
+        now = time.time()
+        waiting = self.conn.execute(
+            "SELECT COUNT(*) FROM cards WHERE status='pending' "
+            "AND (expires_at IS NULL OR expires_at >= ?)", (now,)).fetchone()[0]
+        return {"cards": waiting,
                 "kept": one("SELECT COUNT(*) FROM items WHERE verdict='keep'"),
                 "notes": one("SELECT COUNT(*) FROM kb_notes WHERE deleted=0")}
 
