@@ -99,18 +99,37 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
 
     @app.get("/api/cards")
     def api_cards(status: str = "pending", _=api, s: Store = Depends(store)):
+        runner = actions.Runner.from_config(cfg)
         out = []
         for card in s.list_cards(status or None):
-            card["preview"] = actions.preview(card["action_type"], card["params"])
-            card["fields"] = [f.name for f in actions.get(card["action_type"]).fields]
+            name = card["action_type"]
+            card["title"] = actions.clean_text(card["title"] or "")
+            card["why"] = actions.clean_text(card["why"] or "")
+            card["confirm"] = cards.confirm_digest(card, runner)     # of what is stored
+            card["preview"] = actions.preview(name, card["params"])
+            card["params"] = actions.shown(name, card["params"])      # as it will run
+            card["fields"] = [f.name for f in actions.get(name).fields]
+            card["verb"] = actions.verb(name)
+            card["consequence"] = actions.consequence(name, card["params"], runner)
+            card["link_host"] = (actions.link_host(card["params"].get("url", ""))
+                                 if name == "open_url" else None)
             out.append(card)
         return out
 
     @app.post("/api/cards/{card_id}/fire")
-    def api_fire(card_id: int, dry_run: bool = False, _=api, s: Store = Depends(store)):
+    def api_fire(card_id: int, dry_run: bool = False, expect: str = "", at: float | None = None,
+                 _=api, s: Store = Depends(store)):
         runner = actions.Runner.from_config(cfg, dry_run=dry_run)
+        if not dry_run and not expect:
+            # Only what the user was shown may run: the page sends the card's confirm digest.
+            return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
+                                status_code=400)
         try:
-            return {"ok": True, "result": cards.fire(s, card_id, runner)}
+            return {"ok": True, "result": cards.fire(s, card_id, runner, expect=expect or None,
+                                                     at=at)}
+        except cards.Changed as e:
+            return JSONResponse({"ok": False, "error": str(e), "changed": True},
+                                status_code=409)
         except (actions.ActionError, cards.NotFireable) as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
 
@@ -123,15 +142,26 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
         return {"ok": True}
 
     @app.patch("/api/cards/{card_id}")
-    async def api_edit(card_id: int, request: Request, _=api, s: Store = Depends(store)):
+    async def api_edit(card_id: int, request: Request, expect: str = "", _=api,
+                       s: Store = Depends(store)):
         body = await request.json()
         if not isinstance(body, dict):
             return JSONResponse({"ok": False, "error": "expected an object"}, status_code=400)
+        if not expect:
+            # An edit lands only on the card the page was showing, never on a newer one.
+            return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
+                                status_code=400)
         try:
-            params = cards.edit(s, card_id, {k: str(v) for k, v in body.items()})
+            params = cards.edit(s, card_id, {k: str(v) for k, v in body.items()},
+                                expect=expect, runner=actions.Runner.from_config(cfg))
+        except cards.Changed as e:
+            return JSONResponse({"ok": False, "error": str(e), "changed": True},
+                                status_code=409)
         except (actions.ActionError, cards.NotFireable) as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-        return {"ok": True, "params": params}
+        written = {**s.get_card(card_id), "params": params}      # what this edit wrote
+        return {"ok": True, "params": params,
+                "confirm": cards.confirm_digest(written, actions.Runner.from_config(cfg))}
 
     @app.get("/api/notes")
     def api_notes(_=api):

@@ -220,20 +220,24 @@ def test_source_problems_come_only_from_the_nightly_job(store, cfg, monkeypatch)
 
 
 def test_nothing_personal_ever_reaches_the_status(store, cfg, capsys, hearth_home, monkeypatch):
-    """A distinctive string planted in an item, a note overview, a card and an egress preview
-    never appears in status.json or `hearth status`."""
+    """A distinctive string planted in an item, a note overview and an egress preview never
+    appears in status.json or `hearth status`. Waiting cards are published on purpose (the menu
+    bar shows and confirms them), in the private file only, never in the terminal summary."""
     store.upsert_item(source="files", source_key="k", content_hash="h", verdict="keep",
                       title=f"Title {CANARY}", summary=f"Summary {CANARY}", topics=["Work"])
     store.save_kb_note("Topics/Work.md", "topic", "Work", f"Overview {CANARY}")
-    store.add_card(title=f"Card {CANARY}", why=CANARY, action_type="create_note", params={},
-                   sources=["files:1"], fingerprint="f")
     store.log_egress("anthropic", "kb", 10, f"preview {CANARY}", "0" * 64)
-    status.write(status.snapshot(cfg, store))
+    store.add_card(title="Card CARDMARK", why="because", action_type="create_note",
+                   params={"title": "Note", "body": "Body"}, sources=["files:1"],
+                   fingerprint="f")
+    status.publish(cfg, store)
     monkeypatch.setattr(scheduler, "status", lambda *a, **k: {"installed": False})
     cli.main(["status"])
+    text = capsys.readouterr().out
     cli.main(["status", "--json"])
-    assert CANARY not in status.status_path().read_text()
-    assert CANARY not in capsys.readouterr().out
+    doc = capsys.readouterr().out
+    assert CANARY not in status.status_path().read_text() and CANARY not in text + doc
+    assert "CARDMARK" in status.status_path().read_text() and "CARDMARK" not in text
 
 
 def test_the_status_file_is_private_and_replaced_atomically(store, cfg, tmp_path):

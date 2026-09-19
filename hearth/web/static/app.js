@@ -62,6 +62,12 @@ async function loadCards() {
   box.replaceChildren(...cards.map(cardView));
 }
 
+function flash(text) {
+  const note = el("p", { className: "msg ok", textContent: text });
+  $("#cards").prepend(note);
+  setTimeout(() => note.remove(), 6000);
+}
+
 function cardView(card) {
   const message = el("span", { className: "msg" });
   const inputs = new Map();
@@ -79,13 +85,27 @@ function cardView(card) {
   const dry = el("button", { className: "ghost", textContent: "Dry run" });
   const drop = el("button", { className: "danger", textContent: "Dismiss" });
 
+  // Saves the fields changed on this page, but only onto the card this page is showing (the
+  // server refuses if it changed meanwhile). Returns true when something was saved: the card
+  // is then shown again as saved, and running it takes a fresh click, so what runs is always
+  // what is on screen.
   const save = async () => {
     const changed = {};
     for (const [key, input] of inputs) {
       const original = Array.isArray(card.params[key]) ? card.params[key].join(", ") : String(card.params[key]);
       if (input.value !== original) changed[key] = input.value;
     }
-    if (Object.keys(changed).length) await api(`/api/cards/${card.id}`, { method: "PATCH", body: JSON.stringify(changed) });
+    if (!Object.keys(changed).length) return false;
+    await api(`/api/cards/${card.id}?expect=${encodeURIComponent(card.confirm)}`,
+      { method: "PATCH", body: JSON.stringify(changed) });
+    return true;
+  };
+
+  const savedFirst = async () => {
+    if (!(await save())) return false;
+    await loadCards();
+    flash("Saved. Check the card, then press Run this again.");
+    return true;
   };
 
   const act = async (fn, working) => {
@@ -98,13 +118,14 @@ function cardView(card) {
       message.className = "msg bad";
       message.textContent = e.message;
       [fire, dry, drop].forEach((b) => (b.disabled = false));
+      if (/changed since you looked/.test(e.message)) setTimeout(loadCards, 1500);
     }
   };
 
   fire.onclick = () =>
     act(async () => {
-      await save();
-      const res = await api(`/api/cards/${card.id}/fire`, { method: "POST" });
+      if (await savedFirst()) return;
+      const res = await api(`/api/cards/${card.id}/fire?expect=${encodeURIComponent(card.confirm)}`, { method: "POST" });
       message.className = "msg ok";
       message.textContent = res.result;
       setTimeout(loadCards, 1200);
@@ -112,7 +133,7 @@ function cardView(card) {
 
   dry.onclick = () =>
     act(async () => {
-      await save();
+      if (await savedFirst()) return;
       const res = await api(`/api/cards/${card.id}/fire?dry_run=true`, { method: "POST" });
       message.className = "msg ok";
       message.textContent = res.result;
@@ -129,6 +150,7 @@ function cardView(card) {
     el("h3", { textContent: card.title }),
     el("p", { className: "why", textContent: card.why }),
     list,
+    el("p", { className: "why", textContent: card.consequence }),
     el("div", { className: "actions" }, fire, dry, drop,
       el("span", { className: "kind", textContent: card.action_type }), message));
 }

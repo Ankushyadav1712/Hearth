@@ -7,8 +7,9 @@ refreshes it at each step. `assess()` adds the warnings that depend on the clock
 something being alive (is the job loaded, is a run overdue), given those live facts: the menu
 bar and `hearth status` both use the same rules.
 
-Counts and statuses only: no item titles or summaries, no note text, no log lines. (Waiting
-cards are added in F2.) Never reads inside the notes folder and never touches a data source.
+Counts and statuses, plus the waiting cards (so the menu bar can show and confirm them): never
+item titles or summaries, note text, egress previews or log lines. Never reads inside the notes
+folder and never touches a data source.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ NIGHTLY_MISSING = 50 * 3600    # the nightly job hasn't even tried for this long
 CRASH_GRACE = 300              # nightly.log written this long after the last recorded attempt
 WAKE_GRACE = 180               # launchd runs a missed 03:00 job at wake: give it a moment
 SUCCESS = ("ok", "partial")
+MAX_CARDS = 20
 PROTECTED = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
 LEVELS = {"error": 0, "warn": 1, "info": 2}
 
@@ -151,9 +153,46 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
             "interrupted_at": max((r["started_at"] for r in stale), default=None),
         },
         "attention": attention,
-        "counts": store.counts(),
-        "cards": [],
+        "cards": _cards(cfg, store, now),   # listing marks expired cards: same clock as counts
+        "counts": store.counts(now),
     }
+
+
+def _cards(cfg: config.Config, store: Store, now: float | None = None) -> list[dict]:
+    """The newest waiting cards as the menu bar shows them: cleaned text, what will happen,
+    where a link really goes, and the digest the user confirms."""
+    from . import actions, cards
+    from .pipeline import SOURCE_LABELS
+
+    runner = actions.Runner.from_config(cfg)
+    out = []
+    for card in store.list_cards("pending", now=now)[:MAX_CARDS]:
+        try:
+            name, params = card["action_type"], card["params"]
+            preview = [line.partition(": ") for line in actions.preview(name, params)]
+            origins = []
+            for ref in card.get("sources") or []:
+                label = SOURCE_LABELS.get(str(ref).partition(":")[0])
+                if label and label not in origins:
+                    origins.append(label)
+            out.append({
+                "id": card["id"],
+                "title": actions.clean_text(card["title"] or ""),
+                "why": actions.clean_text(card["why"] or ""),
+                "action": name,
+                "verb": actions.verb(name),
+                "preview": [[label, value] for label, _, value in preview],
+                "consequence": actions.consequence(name, params, runner),
+                "link_host": (actions.link_host(params.get("url", ""))
+                              if name == "open_url" else None),
+                "from": origins,
+                "created_at": card["created_at"],
+                "expires_at": card["expires_at"],
+                "confirm": cards.confirm_digest(card, runner),
+            })
+        except (actions.ActionError, KeyError, TypeError, ValueError):
+            continue                     # a malformed card isn't offered for confirming
+    return out
 
 
 def _alive(pid: int) -> bool:

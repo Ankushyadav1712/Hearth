@@ -17,7 +17,7 @@ import json
 import time
 from dataclasses import dataclass, field
 
-from . import actions, config, pii
+from . import actions, config, pii, status
 from .kb import inline
 from .llm import EgressGuard
 from .store import Store
@@ -149,8 +149,8 @@ def parse(raw: str, items: list[dict]) -> tuple[list[Proposal], list[str]]:
     out: list[Proposal] = []
     for card in raw_cards[: MAX_CARDS * 2]:
         try:
-            title = str(card["title"]).strip()[:120]
-            why = str(card["why"]).strip()[:300]
+            title = actions.clean_text(str(card["title"])).strip()[:120]
+            why = actions.clean_text(str(card["why"])).strip()[:300]
             action = card["action"]
             action_type = action["type"]
             params = action["params"]
@@ -167,7 +167,7 @@ def parse(raw: str, items: list[dict]) -> tuple[list[Proposal], list[str]]:
         try:
             clean = actions.validate(action_type, params)
         except actions.ActionError as e:
-            dropped.append(f"{title}: {e}")
+            dropped.append(actions.clean_text(f"{title}: {e}"))
             continue
         out.append(Proposal(
             title=inline(title),
@@ -211,6 +211,13 @@ class MakeResult:
 
 
 def make(cfg: config.Config, store: Store, model, *, days: int = LOOKBACK_DAYS) -> MakeResult:
+    try:
+        return _make(cfg, store, model, days)
+    finally:
+        status.refresh(cfg, store)
+
+
+def _make(cfg: config.Config, store: Store, model, days: int) -> MakeResult:
     items = entries(store, days=days)
     result = MakeResult(considered=len(items))
     if not items:
@@ -242,50 +249,113 @@ class NotFireable(RuntimeError):
     pass
 
 
-def fire(store: Store, card_id: int, runner: actions.Runner | None = None) -> str:
-    """Carry out one approved card. The only path from a card to a side effect."""
-    card = store.get_card(card_id)
-    if card is None:
-        raise NotFireable(f"no card {card_id}")
-    if card["status"] != "pending":
-        raise NotFireable(f"card {card_id} is {card['status']}, not pending")
+class Changed(NotFireable):
+    """The card isn't what the user confirmed any more (edited, the email route switched), or
+    the confirmation is too old. Nothing ran."""
+
+
+CONFIRM_TTL = 120            # seconds a confirmation from the menu bar stays good
+STUCK_AFTER = 600            # a card claimed this long ago and never finished can be dismissed
+
+
+def confirm_digest(card: dict, runner: actions.Runner | None = None) -> str:
+    """What the user saw and confirmed: the card, its action and parameters, and for an email
+    where the draft will go (Mail, or Gmail and which account). Any change means look again."""
+    route = None
+    if card["action_type"] == "draft_email":
+        runner = runner or actions.Runner()
+        route = [runner.email, runner.gmail_account]
+    blob = json.dumps([card["id"], card["action_type"], card["params"], route],
+                      sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def fire(store: Store, card_id: int, runner: actions.Runner | None = None, *,
+         expect: str | None = None, at: float | None = None) -> str:
+    """Carry out one card the user confirmed. The only path from a card to a side effect.
+
+    `expect` is the confirm_digest the user was shown; `at` when they confirmed (the menu bar
+    sends it). A refusal runs nothing and writes no audit row: the audit log records only what
+    ran. A real fire claims the card first, so it runs once however many ask at the same time,
+    and ends done or failed, never left half-way.
+    """
     try:
-        result = actions.run(card["action_type"], card["params"], runner)
-    except actions.ActionError as e:
-        store.set_card_status(card_id, "failed", str(e))
-        store.log_audit(card_id, card["action_type"], card["params"], f"failed: {e}")
-        raise
-    if runner is not None and runner.dry_run:
-        # A dry run changes nothing, so the card stays pending.
-        store.log_audit(card_id, card["action_type"], card["params"], f"dry run: {result}")
+        card = store.get_card(card_id)
+        if card is None:
+            raise NotFireable(f"no card {card_id}")
+        if card["status"] != "pending":
+            raise NotFireable(f"card {card_id} is {card['status']}, not pending")
+        if expect is not None and expect != confirm_digest(card, runner):
+            raise Changed("this card changed since you looked at it; look again")
+        if at is not None and not (time.time() - CONFIRM_TTL <= at <= time.time() + 30):
+            raise Changed("that confirmation is too old; look at the card again")
+        if runner is not None and runner.dry_run:
+            # A dry run changes nothing, so the card stays pending and isn't claimed.
+            result = actions.run(card["action_type"], card["params"], runner)
+            store.log_audit(card_id, card["action_type"], card["params"], f"dry run: {result}")
+            return result
+        if not store.claim_card(card_id, card["params"]):
+            # Taken by another fire, or edited since it was checked: nothing runs.
+            fresh = store.get_card(card_id)
+            if fresh is not None and fresh["status"] == "pending":
+                raise Changed("this card changed since you looked at it; look again")
+            raise NotFireable(f"card {card_id} is already being run")
+        try:
+            result = actions.run(card["action_type"], card["params"], runner)
+        except actions.ActionError as e:
+            store.finish_card(card_id, "failed", str(e))
+            store.log_audit(card_id, card["action_type"], card["params"], f"failed: {e}")
+            raise
+        except BaseException as e:
+            store.finish_card(card_id, "failed", f"failed ({type(e).__name__})")
+            store.log_audit(card_id, card["action_type"], card["params"],
+                            f"failed: {type(e).__name__}")
+            raise
+        store.finish_card(card_id, "done", result)
+        store.log_audit(card_id, card["action_type"], card["params"], f"done: {result}")
         return result
-    store.set_card_status(card_id, "done", result)
-    store.log_audit(card_id, card["action_type"], card["params"], f"done: {result}")
-    return result
+    finally:
+        status.refresh(None, store)
 
 
 def dismiss(store: Store, card_id: int) -> None:
-    card = store.get_card(card_id)
-    if card is None:
-        raise NotFireable(f"no card {card_id}")
-    store.set_card_status(card_id, "dismissed")
+    """Dismiss a pending card, or one stuck mid-fire (claimed over 10 minutes ago)."""
+    try:
+        if store.dismiss_card(card_id, STUCK_AFTER):
+            return
+        card = store.get_card(card_id)
+        if card is None:
+            raise NotFireable(f"no card {card_id}")
+        raise NotFireable(f"card {card_id} is {card['status']}; only a waiting, failed or "
+                          "expired card can be dismissed")
+    finally:
+        status.refresh(None, store)
 
 
-def edit(store: Store, card_id: int, changes: dict[str, str]) -> dict:
-    """Change a pending card's parameters; the result must still validate."""
-    card = store.get_card(card_id)
-    if card is None:
-        raise NotFireable(f"no card {card_id}")
-    if card["status"] != "pending":
-        raise NotFireable(f"card {card_id} is {card['status']}, not pending")
-    params = dict(card["params"])
-    for key, value in changes.items():
-        if value == "":
-            params.pop(key, None)
-        elif key == "to":
-            params[key] = [v.strip() for v in value.split(",") if v.strip()]
-        else:
-            params[key] = value
-    clean = actions.validate(card["action_type"], params)
-    store.update_card_params(card_id, clean)
-    return clean
+def edit(store: Store, card_id: int, changes: dict[str, str], *,
+         expect: str | None = None, runner: actions.Runner | None = None) -> dict:
+    """Change a pending card's parameters; the result must still validate. With `expect`
+    (the digest of the card the editor was showing), a card changed meanwhile is refused, so
+    an edit never lands on top of changes the editor never saw."""
+    try:
+        card = store.get_card(card_id)
+        if card is None:
+            raise NotFireable(f"no card {card_id}")
+        if card["status"] != "pending":
+            raise NotFireable(f"card {card_id} is {card['status']}, not pending")
+        if expect is not None and expect != confirm_digest(card, runner):
+            raise Changed("this card changed since you looked at it; look again")
+        params = dict(card["params"])
+        for key, value in changes.items():
+            if value == "":
+                params.pop(key, None)
+            elif key == "to":
+                params[key] = [v.strip() for v in value.split(",") if v.strip()]
+            else:
+                params[key] = value
+        clean = actions.validate(card["action_type"], params)
+        if not store.update_card_params(card_id, clean, expected=card["params"]):
+            raise Changed("this card changed since you looked at it; look again")
+        return clean
+    finally:
+        status.refresh(None, store)

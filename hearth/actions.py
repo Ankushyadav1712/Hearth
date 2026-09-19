@@ -15,13 +15,19 @@ Design rules, all enforced here rather than in a prompt:
 
 from __future__ import annotations
 
+import bisect
+import datetime
+import ipaddress
 import re
 import subprocess
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+
+import idna
 
 from . import config
 
@@ -46,11 +52,139 @@ class Field:
     help: str = ""
 
 
+# What a card may contain is what the user can see: every character that stays either draws
+# something or changes how the one next to it draws. Removed:
+#   - every format character (category Cf): bidi overrides and isolates (which can reverse a
+#     file name or a link), zero-width spaces, word joiners, BOM, soft hyphens, interlinear
+#     annotations, and the invisible "tag" characters that can smuggle a whole hidden sentence
+#     into a clipboard or a draft;
+#   - controls (C0 and C1), surrogates, private use. Tabs become spaces and other line breaks
+#     (CR, VT, FF, NEL, U+2028/2029) become newlines, so "17<tab>250.00" doesn't turn into
+#     "17250.00". Unusual spaces (no-break, thin, hair...) become plain spaces;
+#   - characters that draw nothing: Hangul fillers, the blank Braille pattern, the combining
+#     grapheme joiner, Khmer inherent vowels, the Khitan filler, the object replacement
+#     character;
+#   - code points with no character assigned yet (they render as nothing), and the whole
+#     U+E0000-E0FFF block (tags, the supplementary variation selectors and the unassigned
+#     code points between them);
+#   - variation selectors, except U+FE0E/U+FE0F right after an emoji (❤️, or a keycap like
+#     1️⃣), where they switch between the emoji and the text look. Anywhere else they draw
+#     nothing, so one after every letter or digit would be a hidden message; the same goes
+#     for Mongolian variant selectors outside Mongolian letters;
+#   - the joiners U+200C/U+200D, except where they change the drawing: inside an emoji
+#     sequence (👨‍👩‍👧), next to a virama in Indic and other Brahmic scripts (the half form
+#     in नमस्‍ते), and between the letters of scripts that join, like Arabic and Persian.
+# Look-alike letters (Cyrillic а for Latin a) are real, visible characters and stay; where one
+# would matter, in links and addresses, it is shown for what it is or refused.
+_JOINERS = frozenset("\u200c\u200d")
+_BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800\u034f\u17b4\u17b5\ufffc\U00016fe4")
+_DROP_CATEGORIES = frozenset({"Cf", "Cc", "Cs", "Co", "Cn", "Zl", "Zp"})
+_MONGOLIAN_FVS = frozenset("\u180b\u180c\u180d\u180f")
+_NEWLINES = frozenset("\r\x0b\x0c\x85\u2028\u2029")
+_EMOJI_SELECTORS = frozenset("\ufe0e\ufe0f")
+_KEYCAP = "\u20e3"
+_SKIN_TONES = ("\U0001f3fb", "\U0001f3ff")
+
+# Unicode's Extended_Pictographic property (emoji-data.txt, Unicode 17), which Python's
+# unicodedata doesn't carry. Every emoji that can take a selector or sit in a ZWJ sequence is
+# in it.
+_PICTOGRAPHIC_RANGES = (
+    "a9 ae 203c 2049 2122 2139 2194-2199 21a9-21aa 231a-231b 2328 23cf 23e9-23f3 "
+    "23f8-23fa 24c2 25aa-25ab 25b6 25c0 25fb-25fe 2600-2604 260e 2611 2614-2615 2618 261d "
+    "2620 2622-2623 2626 262a 262e-262f 2638-263a 2640 2642 2648-2653 265f-2660 2663 "
+    "2665-2666 2668 267b 267e-267f 2692-2697 2699 269b-269c 26a0-26a1 26a7 26aa-26ab "
+    "26b0-26b1 26bd-26be 26c4-26c5 26c8 26ce-26cf 26d1 26d3-26d4 26e9-26ea 26f0-26f5 "
+    "26f7-26fa 26fd 2702 2705 2708-270d 270f 2712 2714 2716 271d 2721 2728 2733-2734 2744 "
+    "2747 274c 274e 2753-2755 2757 2763-2764 2795-2797 27a1 27b0 27bf 2934-2935 2b05-2b07 "
+    "2b1b-2b1c 2b50 2b55 3030 303d 3297 3299 1f004 1f02c-1f02f 1f094-1f09f 1f0af-1f0b0 "
+    "1f0c0 1f0cf-1f0d0 1f0f6-1f0ff 1f170-1f171 1f17e-1f17f 1f18e 1f191-1f19a 1f1ae-1f1e5 "
+    "1f201-1f20f 1f21a 1f22f 1f232-1f23a 1f23c-1f23f 1f249-1f25f 1f266-1f321 1f324-1f393 "
+    "1f396-1f397 1f399-1f39b 1f39e-1f3f0 1f3f3-1f3f5 1f3f7-1f3fa 1f400-1f4fd 1f4ff-1f53d "
+    "1f549-1f54e 1f550-1f567 1f56f-1f570 1f573-1f57a 1f587 1f58a-1f58d 1f590 1f595-1f596 "
+    "1f5a4-1f5a5 1f5a8 1f5b1-1f5b2 1f5bc 1f5c2-1f5c4 1f5d1-1f5d3 1f5dc-1f5de 1f5e1 1f5e3 "
+    "1f5e8 1f5ef 1f5f3 1f5fa-1f64f 1f680-1f6c5 1f6cb-1f6d2 1f6d5-1f6e5 1f6e9 1f6eb-1f6f0 "
+    "1f6f3-1f6ff 1f7da-1f7ff 1f80c-1f80f 1f848-1f84f 1f85a-1f85f 1f888-1f88f 1f8ae-1f8af "
+    "1f8bc-1f8bf 1f8c2-1f8cf 1f8d9-1f8ff 1f90c-1f93a 1f93c-1f945 1f947-1f9ff 1fa58-1fa5f "
+    "1fa6e-1faff 1fc00-1fffd "
+)
+_PICTOGRAPHIC = tuple(
+    (int(a, 16), int(b or a, 16))
+    for a, _, b in (r.partition("-") for r in "".join(_PICTOGRAPHIC_RANGES).split()))
+_PICTOGRAPHIC_STARTS = tuple(a for a, _ in _PICTOGRAPHIC)
+
+# Scripts whose letters join each other, where a joiner forces or breaks a join (Arabic,
+# Syriac, N'Ko, Mandaic, Mongolian, Phags-pa, Adlam and the historic cursive scripts).
+_JOINING_SCRIPTS = (
+    (0x0600, 0x08FF), (0x1800, 0x18AF), (0xA840, 0xA877), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF),
+    (0x10AC0, 0x10AFF), (0x10B80, 0x10BAF), (0x10D00, 0x10D3F), (0x10EC0, 0x10EFF),
+    (0x10F30, 0x10FAF), (0x11660, 0x1167F), (0x1E900, 0x1E95F),
+)
+
+
+def clean_text(value: str) -> str:
+    """Text as it will be shown and used, with nothing in it the user can't see. Never raises."""
+    kept: list[str] = []
+    for c in value.replace("\r\n", "\n"):
+        if c in _NEWLINES:
+            c = "\n"
+        elif c == "\t" or (unicodedata.category(c) == "Zs" and c != "\u3000"):
+            c = " "                              # the ideographic space is wide: it shows
+        if c in _BLANK or "\U000e0000" <= c <= "\U000e0fff":
+            continue
+        if unicodedata.category(c) in _DROP_CATEGORIES and c != "\n" and c not in _JOINERS:
+            continue
+        kept.append(c)
+    out: list[str] = []
+    for i, c in enumerate(kept):
+        prev = out[-1] if out else ""
+        if "\ufe00" <= c <= "\ufe0f" and not _selects(prev, c, kept[i + 1:i + 2]):
+            continue
+        if c in _MONGOLIAN_FVS and not "\u1820" <= prev <= "\u18aa":
+            continue
+        out.append(c)
+    return "".join(c for i, c in enumerate(out)
+                   if c not in _JOINERS or (0 < i < len(out) - 1
+                                            and _joins(out[i - 1], c, out[i + 1])))
+
+
+def _pictographic(c: str) -> bool:
+    cp = ord(c)
+    i = bisect.bisect_right(_PICTOGRAPHIC_STARTS, cp) - 1
+    return i >= 0 and cp <= _PICTOGRAPHIC[i][1]
+
+
+def _selects(prev: str, selector: str, after: list[str]) -> bool:
+    """Does this variation selector change how `prev` looks? Only the emoji/text pair does, and
+    only on an emoji; on a digit, # or * only as part of a keycap."""
+    if selector not in _EMOJI_SELECTORS or not prev:
+        return False
+    if prev in "0123456789#*":
+        return after == [_KEYCAP]
+    return _pictographic(prev)
+
+
+def _joins(prev: str, joiner: str, nxt: str) -> bool:
+    """Does this joiner, between `prev` and `nxt`, change what is drawn?"""
+    if prev in _JOINERS or nxt in _JOINERS or prev.isspace() or nxt.isspace():
+        return False
+    if joiner == "\u200d" and _pictographic(nxt) and (
+            _pictographic(prev) or prev == "\ufe0f" or _SKIN_TONES[0] <= prev <= _SKIN_TONES[1]):
+        return True                                               # 👨‍👩‍👧, 🏳️‍🌈, 👩🏽‍💻
+    if unicodedata.combining(prev) == 9 or unicodedata.combining(nxt) == 9:
+        return unicodedata.category(prev)[0] in "LM" and unicodedata.category(nxt)[0] in "LM"
+    return _joining_script(prev) and _joining_script(nxt)
+
+
+def _joining_script(c: str) -> bool:
+    cp = ord(c)
+    return (unicodedata.category(c)[0] in "LM"
+            and any(a <= cp <= b for a, b in _JOINING_SCRIPTS))
+
+
 def _text(value, max_len: int) -> str:
     if not isinstance(value, str):
         raise ActionError("expected text")
-    cleaned = value.replace("\r", "").strip()
-    cleaned = "".join(c for c in cleaned if c == "\n" or c >= " ")
+    cleaned = clean_text(value).strip()
     if not cleaned:
         raise ActionError("empty value")
     if len(cleaned) > max_len:
@@ -59,7 +193,8 @@ def _text(value, max_len: int) -> str:
 
 
 EMAIL_RE = re.compile(r"\A[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\Z")
-DATETIME_RE = re.compile(r"\A(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?\Z")
+# ASCII digits only: \d would also accept, say, Bengali ৪ (four), which looks like 8.
+DATETIME_RE = re.compile(r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[ T]([0-9]{2}):([0-9]{2}))?\Z")
 
 
 def parse_datetime(value: str) -> tuple[int, int, int, int, int]:
@@ -69,11 +204,11 @@ def parse_datetime(value: str) -> tuple[int, int, int, int, int]:
     y, mo, d = int(m[1]), int(m[2]), int(m[3])
     hh, mm = int(m[4] or 9), int(m[5] or 0)
     try:
-        time.struct_time((y, mo, d, hh, mm, 0, 0, 1, -1))
-        if not (1 <= mo <= 12 and 1 <= d <= 31 and hh < 24 and mm < 60):
-            raise ValueError
+        datetime.datetime(y, mo, d, hh, mm)     # the 31st of February isn't a real date
     except ValueError as e:
         raise ActionError("not a real date") from e
+    if y < 2000:
+        raise ActionError("not a real date")
     return y, mo, d, hh, mm
 
 
@@ -97,12 +232,12 @@ def _validate_field(f: Field, value):
         url = _text(value, 2000)
         if not url.lower().startswith("https://"):
             raise ActionError("only https:// links are allowed")
-        if re.search(r"[\s<>\"']", url):
+        if re.search(r"[\s<>\"'\\]", url):
             raise ActionError("link contains invalid characters")
-        return url
+        return _ascii_host(url)
     if f.kind == "datetime":
-        parse_datetime(value)
-        return value.strip()
+        # Stored and shown in full, so a date alone reads as the 09:00 it will run at.
+        return "%04d-%02d-%02d %02d:%02d" % parse_datetime(value)
     if f.kind == "number":
         try:
             number = int(str(value).strip())
@@ -117,6 +252,70 @@ def _validate_field(f: Field, value):
             raise ActionError("must be a plain file name")
         return name if name.endswith(".md") else f"{name}.md"
     raise ActionError(f"unknown field kind {f.kind}")  # pragma: no cover - programming error
+
+
+def _ascii_host(url: str) -> str:
+    """The link with its host in the form the browser will actually visit: a lookalike like
+    "аpple.com" (Cyrillic а) becomes xn--pple-43d.com, so it can't pass for apple.com."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        # The host as written: Python's own lower-casing turns a capital Σ before a hyphen
+        # into ς, where browsers use σ, a different domain. UTS #46 does the case mapping.
+        hostinfo = parts.netloc.rpartition("@")[2]
+        host = parts.hostname if hostinfo.startswith("[") else hostinfo.partition(":")[0]
+    except ValueError:
+        raise ActionError("not a valid link") from None
+    if not host:
+        raise ActionError("the link has no host")
+    if parts.username is not None or parts.password is not None:
+        # https://apple.com@evil.example goes to evil.example.
+        raise ActionError("links with a user name in them aren't allowed")
+    if "%" in parts.netloc:
+        # A browser decodes %2E to "." and %D0%B0 to "а": the host shown would not be the host
+        # visited.
+        raise ActionError("links with an encoded host aren't allowed")
+    ascii_host = _plain_host(host)
+    netloc = ascii_host + (f":{port}" if port is not None else "")
+    return urlunsplit((parts.scheme.lower(), netloc, parts.path, parts.query, parts.fragment))
+
+
+def _plain_host(host: str) -> str:
+    """The host as a browser resolves it: a name in lower-case punycode, a dotted IPv4 address
+    or a bracketed IPv6 one. Names are mapped the way browsers map them (UTS #46, the current
+    IDNA rules: faß.de stays xn--fa-hia.de, it doesn't become fass.de), and only then checked,
+    so full-width or other variant characters can't turn into something else later. Other
+    number forms (2130706433, 0x7f.1, 010.0.0.1) are refused: browsers read them as addresses
+    that look nothing like what is written."""
+    if ":" in host:
+        try:
+            return f"[{ipaddress.IPv6Address(host).compressed}]"
+        except ValueError:
+            raise ActionError("the link's host isn't a valid address") from None
+    try:
+        mapped = idna.encode(host, uts46=True, std3_rules=True,
+                             transitional=False).decode("ascii").lower()
+    except (idna.IDNAError, UnicodeError, ValueError):
+        raise ActionError("the link's host isn't a valid name") from None
+    # The trailing dot is taken off after mapping: a full-width "。" becomes "." only then.
+    name, dot = (mapped[:-1], ".") if mapped.endswith(".") else (mapped, "")
+    if not name or "%" in name:
+        raise ActionError("the link's host isn't a valid name")
+    last = name.rsplit(".", 1)[-1]
+    if last.isdigit() or last.startswith("0x"):
+        try:
+            return str(ipaddress.IPv4Address(name))
+        except ValueError:
+            raise ActionError("the link's host isn't a plain IP address or name") from None
+    return name + dot
+
+
+def link_host(url: str) -> str | None:
+    """The host a link goes to, as the browser will see it (None if it isn't a valid link)."""
+    try:
+        return _plain_host(urlsplit(_ascii_host(url)).hostname or "")
+    except (ActionError, ValueError):
+        return None
 
 
 # --- actions --------------------------------------------------------------------------------
@@ -165,7 +364,7 @@ class Runner:
         return cls(kb_dir=cfg.kb_dir, dry_run=dry_run, email=cfg.actions.email,
                    gmail_account=cfg.actions.gmail_account)
 
-    def osascript(self, script: str, args: list[str]) -> str:
+    def osascript(self, script: str, args: list[str], app: str = "the app") -> str:
         if self.dry_run:
             return "dry run: not executed"
         try:
@@ -176,7 +375,7 @@ class Runner:
         except subprocess.TimeoutExpired as e:
             raise ActionError("the app did not respond") from e
         if proc.returncode != 0:
-            raise ActionError(_apple_error(proc.stderr))
+            raise ActionError(_apple_error(proc.stderr, app))
         return proc.stdout.strip()
 
     def open_url(self, url: str) -> str:
@@ -206,10 +405,14 @@ class Runner:
         return f"saved {path}"
 
 
-def _apple_error(stderr: str) -> str:
+def _apple_error(stderr: str, app: str = "the app") -> str:
     text = " ".join(stderr.split())
     if "-1743" in text or "not allowed" in text.lower():
-        return ("macOS blocked this. Allow your terminal to control the app in System Settings "
+        from .sources.base import fda_app
+
+        # Permission belongs to whatever started Hearth: a terminal, or under launchd (the
+        # nightly job, the menu bar's helper) the Python app itself.
+        return (f"macOS blocked this. Allow {fda_app()} to control {app} in System Settings "
                 "→ Privacy & Security → Automation, then try again.")
     return text[:200] or "the app reported an error"
 
@@ -224,6 +427,7 @@ on run argv
         if theNotes is not "" then set body of newReminder to theNotes
         if hasDue is "1" then
             set theDate to current date
+            set day of theDate to 1
             set year of theDate to (item 4 of argv as integer)
             set month of theDate to (item 5 of argv as integer)
             set day of theDate to (item 6 of argv as integer)
@@ -242,6 +446,7 @@ on run argv
     set theTitle to item 1 of argv
     set theNotes to item 2 of argv
     set startDate to current date
+    set day of startDate to 1
     set year of startDate to (item 3 of argv as integer)
     set month of startDate to (item 4 of argv as integer)
     set day of startDate to (item 5 of argv as integer)
@@ -289,14 +494,16 @@ def _run_reminder(runner: Runner, p: dict) -> str:
     due = p.get("due")
     parts = [str(x) for x in parse_datetime(due)] if due else ["0", "0", "0", "0", "0"]
     runner.osascript(REMINDER_SCRIPT,
-                     [p["title"], p.get("notes", ""), "1" if due else "0", *parts])
+                     [p["title"], p.get("notes", ""), "1" if due else "0", *parts],
+                     app="Reminders")
     return "reminder created in Reminders"
 
 
 def _run_event(runner: Runner, p: dict) -> str:
     y, mo, d, hh, mm = parse_datetime(p["start"])
     runner.osascript(EVENT_SCRIPT, [p["title"], p.get("notes", ""), str(y), str(mo), str(d),
-                                    str(hh), str(mm), str(p.get("minutes", "60"))])
+                                    str(hh), str(mm), str(p.get("minutes", "60"))],
+                     app="Calendar")
     return "event created in Calendar (check it before it matters)"
 
 
@@ -333,7 +540,7 @@ def _run_email_draft(runner: Runner, p: dict) -> str:
         runner.open_url(short)
         return ("Gmail draft opened in your browser without the body, which was too long for a "
                 "link — it is on your clipboard, paste it in (⌘V). Nothing was sent")
-    runner.osascript(MAIL_DRAFT_SCRIPT, [p["subject"], p["body"], *p["to"]])
+    runner.osascript(MAIL_DRAFT_SCRIPT, [p["subject"], p["body"], *p["to"]], app="Mail")
     return "draft opened in Mail — nothing was sent"
 
 
@@ -418,8 +625,63 @@ def validate(name: str, params) -> dict:
     return get(name).validate(params)
 
 
+def shown(name: str, params: dict) -> dict:
+    """The parameters as they will run (validated and cleaned), for display. A card that would
+    be refused is still shown, with invisible characters removed."""
+    try:
+        return validate(name, params)
+    except ActionError:
+        return {k: [clean_text(x) for x in v if isinstance(x, str)] if isinstance(v, list)
+                else clean_text(v) if isinstance(v, str) else v for k, v in params.items()}
+
+
 def preview(name: str, params: dict) -> list[str]:
-    return get(name).preview(params)
+    """What the card will do, line by line, cleaned the same way firing would clean it."""
+    return get(name).preview(shown(name, params))
+
+
+VERBS = {"create_reminder": "Create reminder", "create_calendar_event": "Add to Calendar",
+         "draft_email": "Open draft", "create_note": "Save note", "open_url": "Open link",
+         "copy_to_clipboard": "Copy"}
+
+
+def verb(name: str) -> str:
+    """The button that runs it, e.g. "Create reminder"."""
+    get(name)
+    return VERBS[name]
+
+
+def consequence(name: str, params: dict, runner: "Runner | None" = None) -> str:
+    """What will happen, in one plain sentence, before anything happens."""
+    action = get(name)
+    try:
+        p = action.validate(params)
+    except ActionError as e:
+        return f"Can't run as it is: {e}."
+    if name == "create_reminder":
+        due = f", due {p['due']}" if p.get("due") else ""
+        return f"Adds a reminder to Reminders{due}. You can change or delete it there."
+    if name == "create_calendar_event":
+        return (f"Adds an event to your calendar on {p['start']} for {p.get('minutes', '60')} "
+                "minutes. Nobody is invited.")
+    if name == "draft_email":
+        runner = runner or Runner.from_config(config.load())   # where drafts really go
+        n = len(p["to"])
+        who = f"{n} recipient{'s' if n != 1 else ''}"
+        if runner.email == "gmail":
+            url = gmail_compose_url(p["to"], p["subject"], p["body"], runner.gmail_account)
+            extra = ("" if len(url) <= GMAIL_MAX_URL else
+                     " The body is too long for a link, so it goes to your clipboard instead.")
+            return (f"Opens a Gmail draft to {who} in your browser; the draft travels to Google "
+                    f"inside the link.{extra} Nothing is sent.")
+        return f"Opens a draft to {who} in Mail. Nothing is sent."
+    if name == "create_note":
+        return "Saves a note in the Drafts folder of your knowledge base."
+    if name == "open_url":
+        host = link_host(p["url"])
+        return (f"Opens {host} in your browser." if host else
+                "Can't run as it is: the link's host isn't valid.")
+    return "Copies the text to your clipboard, replacing what's there."
 
 
 def describe_all() -> str:

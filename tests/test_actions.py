@@ -13,7 +13,8 @@ class FakeRunner(Runner):
         self.opened = []
         self.copied = []
 
-    def osascript(self, script, args):
+    def osascript(self, script, args, app="the app"):
+        self.apps = getattr(self, "apps", []) + [app]
         self.scripts.append((script, args))
         return "ok"
 
