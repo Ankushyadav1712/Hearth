@@ -201,6 +201,8 @@ def test_cli_schedule_lifecycle(hearth_home, capsys, monkeypatch):
 
     assert cli.main(["schedule", "uninstall"]) == 0
     assert "removed" in capsys.readouterr().out
+    # The fake saw every launchctl call: none reached the user's real launchd.
+    assert runner.verbs == ["bootout", "bootstrap", "print", "bootout"]
 
 
 def test_cli_schedule_install_failure(hearth_home, capsys, monkeypatch):
