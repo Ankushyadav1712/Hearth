@@ -200,7 +200,7 @@ def test_the_snapshot_has_the_published_shape(store, cfg):
     snap = status.snapshot(cfg, store)
     assert snap["schema"] == 1 and snap["cards"] == []
     assert set(snap) == {"schema", "generated_at", "hearth_version", "app_source", "kb",
-                         "schedule", "run", "attention", "counts", "cards"}
+                         "schedule", "run", "attention", "counts", "cards", "claimed"}
     assert set(snap["run"]) == {"active", "last", "last_success_at", "last_nightly",
                                 "nightly_base_at", "interrupted", "interrupted_at"}
     assert snap["run"]["last"]["origin"] == "manual" and snap["counts"]["kept"] == 1
@@ -295,7 +295,27 @@ def test_warning_rules(path):
 def test_there_are_fixtures_for_every_rule():
     ids = {i for p in FIXTURES for i in json.loads(p.read_text())["expect"]}
     assert ids >= {"job-not-loaded", "job-off", "overdue", "nightly-missing", "nightly-crashed",
-                   "interrupted", "model-down"}
+                   "interrupted", "model-down", "card-stuck"}
+
+
+def test_a_card_that_never_finished_is_pointed_out(store, cfg):
+    from hearth import cards
+
+    assert status.STUCK_AFTER == cards.STUCK_AFTER
+    card_id = store.add_card(title="Secret title", why="w", action_type="create_note",
+                             params={"title": "N", "body": "B"}, sources=[], fingerprint="f")
+    assert store.claim_card(card_id)
+    snap = status.snapshot(cfg, store)
+    [claimed] = snap["claimed"]
+    assert claimed["id"] == card_id and set(claimed) == {"id", "claimed_at"}
+    assert "Secret title" not in json.dumps(snap["claimed"])
+    fresh = status.assess(snap, True, claimed["claimed_at"] + 60)
+    assert "card-stuck" not in [w["id"] for w in fresh]
+    [stuck] = [w for w in status.assess(snap, True, claimed["claimed_at"] + 601)
+               if w["id"] == "card-stuck"]
+    assert stuck["text"] == (f"Card {card_id} started running over 10 minutes ago and never "
+                             "finished.")
+    assert stuck["fix"].endswith(f"`hearth cards dismiss {card_id}`.")
 
 
 # --- `hearth status` and `hearth doctor` ---------------------------------------------------

@@ -1,12 +1,38 @@
-"""Builders for synthetic app databases. Schemas mirror the columns Hearth reads."""
+"""Stand-ins shared by the tests: launchctl, and builders for synthetic app databases (their
+schemas mirror the columns Hearth reads)."""
 
 from __future__ import annotations
 
 import gzip
 import sqlite3
+import subprocess
 from pathlib import Path
 
 from hearth.sources.base import to_apple_time
+
+
+class FakeLaunchctl:
+    """Records launchctl invocations and returns a canned result. `loaded` answers `print`
+    (None: the same as every other verb)."""
+
+    def __init__(self, returncode=0, stderr="", loaded=None):
+        self.calls = []
+        self.returncode = returncode
+        self.stderr = stderr
+        self.loaded = loaded
+
+    def __call__(self, args, **kw):
+        self.calls.append(args)
+        code = self.returncode
+        if args[1] == "bootout":       # "not loaded" is normal and ignored
+            code = 0 if self.returncode == 0 else 3
+        if args[1] == "print" and self.loaded is not None:
+            code = 0 if self.loaded else 113
+        return subprocess.CompletedProcess(args, code, "", self.stderr)
+
+    @property
+    def verbs(self):
+        return [a[1] for a in self.calls]
 
 
 def pb_varint(n: int) -> bytes:

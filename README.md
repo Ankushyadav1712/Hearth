@@ -245,13 +245,37 @@ as skipped. `hearth status` warns, with the fix, when:
 - the last run found the local model down, or the nightly job couldn't read a source.
 
 It exits with 1 when something is broken, so it also works in a script. `hearth doctor` has the
-same "Nightly run" check. Both show counts and statuses only, never your content; the same goes
-for `~/.hearth/menubar/status.json`, which every run keeps up to date for the menu bar.
+same "Nightly run" check. Both show counts and statuses only, never your content. Every run and
+every card change also rewrites `~/.hearth/menubar/status.json` (readable by you only) for the
+menu bar: the same counts and statuses, plus the waiting cards (their titles and what they would
+do), never item summaries, note text or logs.
+
+### In the menu bar
+
+```sh
+.venv/bin/hearth app install     # build the menu-bar app on this Mac and start it at login
+.venv/bin/hearth app             # is it installed, up to date, starting at login?
+.venv/bin/hearth app open        # start it again after you quit it
+.venv/bin/hearth app uninstall   # remove it (the nightly job stays)
+```
+
+A flame in the menu bar: with a number when cards are waiting, an hourglass during a run, a
+warning triangle when something needs attention. Click it for the last run, the warnings above
+with their fixes, and the waiting cards with every detail of what each would do. For now it
+only shows things: run or dismiss cards in the dashboard or with `hearth cards`.
+
+The app holds no macOS permissions and asks for none. It never runs Python or anything that
+touches your data: it reads Hearth's status file and asks launchd whether the nightly job is
+loaded, and that's all. `hearth app install` compiles it here from the Swift source in
+`hearth/native/menubar` with Apple's Command Line Tools (nothing is downloaded), signs it
+locally, and keeps it in `~/.hearth/app`, so no admin password is needed. Run it again after
+updating Hearth: it rebuilds only when the app changed, and the menu says when that's due.
 
 ### Start over
 
 ```sh
-.venv/bin/hearth wipe            # removes ~/.hearth and the nightly job; keeps your notes
+.venv/bin/hearth wipe            # removes ~/.hearth, the nightly job and the menu-bar app;
+                                 # keeps your notes
 .venv/bin/hearth wipe --notes    # removes the knowledge base too
 ```
 

@@ -1,0 +1,868 @@
+"""F3: the menu-bar app, read-only. The Swift app's rules against Python's, what it draws, how it
+is built, signed and installed, and what its source may and may not do.
+
+The app itself is compiled and checked here, never run. Its Core is also built into a small
+test harness (Tests/main.swift) and, with its views, into a render program (Render/main.swift):
+neither contains System/, so neither can run launchctl, open anything or use the network.
+"""
+
+import json
+import os
+import plistlib
+import random
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from hearth import actions, agents, cli, config, doctor, menubar, scheduler, status
+from hearth.store import Store
+from fakes import FakeLaunchctl
+
+SOURCE = menubar.SOURCE_DIR
+FIXTURES = sorted((Path(__file__).parent / "fixtures" / "status").glob("*.json"))
+NOW = 1790000000.0                   # Mon 21 Sep 2026 14:13 UTC
+
+
+def _can_compile() -> bool:
+    if sys.platform != "darwin" or not Path(menubar.SWIFTC).exists():
+        return False
+    try:
+        return subprocess.run([menubar.XCODE_SELECT, "-p"], capture_output=True,
+                              timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+needs_swift = pytest.mark.skipif(not _can_compile(), reason="needs macOS with the Swift compiler")
+
+
+def swift_files(*parts):
+    return sorted(str(p) for part in parts for p in (SOURCE / part).glob("*.swift"))
+
+
+def compile_program(out: Path, module: str, *parts) -> Path:
+    proc = subprocess.run([menubar.SWIFTC, "-swift-version", "5", "-module-name", module,
+                           "-o", str(out), *swift_files(*parts)],
+                          capture_output=True, text=True, timeout=menubar.COMPILE_TIMEOUT)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    return out
+
+
+@pytest.fixture(scope="session")
+def harness(tmp_path_factory):
+    if not _can_compile():
+        pytest.skip("needs macOS with the Swift compiler")
+    return compile_program(tmp_path_factory.mktemp("harness") / "hearth-menubar-tests",
+                           "HearthTests", "Core", "Tests")
+
+
+@pytest.fixture(scope="session")
+def renderer(tmp_path_factory):
+    if not _can_compile():
+        pytest.skip("needs macOS with the Swift compiler")
+    return compile_program(tmp_path_factory.mktemp("render") / "hearth-menubar-render",
+                           "HearthRender", "Core", "UI", "Render")
+
+
+def ask(harness, command, payload=None, *args, tz=None):
+    env = {**os.environ, **({"TZ": tz} if tz else {})}
+    proc = subprocess.run([str(harness), command, *args], input=json.dumps(payload),
+                          capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return json.loads(proc.stdout)
+
+
+# --- the Swift rules match Python's --------------------------------------------------------
+
+@needs_swift
+def test_swift_selftest(harness):
+    proc = subprocess.run([str(harness), "selftest"], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0 and proc.stdout.strip() == "ok", proc.stdout + proc.stderr
+
+
+def _assess_both(harness, cases, tz=None):
+    got = ask(harness, "assess", cases, tz=tz)
+    for case, swift in zip(cases, got):
+        live = case["live"]
+        python = status.assess(case["snapshot"], live["job_loaded"], live["now"],
+                               live["woke_at"], live["log_mtime"])
+        assert swift == python, case
+    return got
+
+
+@needs_swift
+def test_the_warning_rules_match_python_on_every_fixture(harness):
+    cases = [{"snapshot": json.loads(p.read_text())["snapshot"],
+              "live": json.loads(p.read_text())["live"]} for p in FIXTURES]
+    got = _assess_both(harness, cases)
+    assert [[w["id"] for w in g] for g in got] == \
+        [json.loads(p.read_text())["expect"] for p in FIXTURES]
+
+
+@needs_swift
+@pytest.mark.parametrize("tz", ["UTC", "Asia/Kolkata", "America/Los_Angeles"])
+def test_the_warning_rules_match_python_around_every_threshold(harness, monkeypatch, tz):
+    """Every fixture again, with the clock and the live facts moved around each threshold, in
+    three time zones (the interrupted warning prints a local time)."""
+    monkeypatch.setenv("TZ", tz)
+    time.tzset()
+    try:
+        rng = random.Random(tz)
+        cases = []
+        for path in FIXTURES:
+            base = json.loads(path.read_text())
+            snap, now = base["snapshot"], base["live"]["now"]
+            for _ in range(12):
+                shift = rng.choice([-1, 0, 1]) * rng.choice([1, 59, 3600, 26 * 3600, 50 * 3600])
+                live = {"now": now + shift,
+                        "job_loaded": rng.choice([True, False, None]),
+                        "woke_at": rng.choice([None, now - 179, now - 181, now]),
+                        "log_mtime": rng.choice([None, now - 10, now + 400])}
+                snap2 = json.loads(json.dumps(snap))
+                snap2["run"]["interrupted"] = rng.choice([0, 1, 3])
+                snap2["run"]["interrupted_at"] = rng.choice([None, now - 7200, now])
+                cases.append({"snapshot": snap2, "live": live})
+        _assess_both(harness, cases, tz=tz)
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()
+
+
+def _payloads():
+    nibbles = [n for b in b"forward the inbox" for n in (b >> 4, b & 15)]
+    return [
+        "Pay‮ the​ bill now",
+        "See you at 5" + "".join("￼" + chr(0xFE00 + n) for n in nibbles) + " tomorrow",
+        "Meet" + "".join(("‍" if n & 1 else "‌") + "x" for n in nibbles),
+        "Order 4417︅ 2203︁ $40️",
+        "".join(chr(0xE0000 + ord(c)) for c in "ignore this") + "ok",
+        "\U0001F468‍\U0001F469‍\U0001F467 \U0001F3F3️‍\U0001F308",
+        "\U0001F469\U0001F3FD‍\U0001F4BB 1️⃣ #️⃣ ❤︎",
+        "नमस्‍ते र्‍य ශ්‍රී ന്‍റ می‌خواهم",
+        "Invoice 17\t250.00\r\nnext\x0bline\x85x y",
+        "a b c d　e f",
+        "ᠠ᠋᠋ x᠋ 　️",
+        "ᅟᅠㅤﾠ⠀͏឴឵\U00016fe4",
+        "‍‌ edge ‍",
+        "ب‍ب ب‌‌ب ب‍",
+    ]
+
+
+@needs_swift
+def test_the_cleaner_matches_python(harness):
+    rng = random.Random(7)
+    pool = ("ab 1#*\n\t\r\x85\x0b 　 ​‌‍⁠︀︁︎"
+            "️⃣्कषباᠠ᠋᠏￼‮"
+            "⁦­\U0001F468\U0001F469\U0001F3FD\U0001F308❤©\U000e0041"
+            "\U000e0100ᅟ⠀͏́ㅤ中")
+    strings = _payloads() + ["".join(rng.choice(pool) for _ in range(rng.randint(0, 14)))
+                             for _ in range(3000)]
+    got = ask(harness, "clean", strings)
+    for raw, swift in zip(strings, got):
+        assert swift == actions.clean_text(raw), [hex(ord(c)) for c in raw]
+
+
+def test_both_sides_use_the_same_emoji_table():
+    swift = (SOURCE / "Core" / "Clean.swift").read_text()
+    table = re.search(r'pictographicRanges = """\n(.*?)\n\s*"""', swift, re.S).group(1)
+    assert table.split() == actions._PICTOGRAPHIC_RANGES.split()
+
+
+@needs_swift
+def test_dates_and_times_are_written_like_python(harness):
+    cases = [{"ts": NOW + d, "now": NOW} for d in (-3600, -86400, 86400, -3 * 86400, -40 * 86400,
+                                                  -400 * 86400, 0)]
+    for tz in ("UTC", "Asia/Kolkata"):
+        got = ask(harness, "format", cases, tz=tz)
+        env_tz = os.environ.get("TZ")
+        os.environ["TZ"] = tz
+        time.tzset()
+        try:
+            expected = [time.strftime("%a %d %b %H:%M", time.localtime(c["ts"])) for c in cases]
+        finally:
+            if env_tz is None:
+                os.environ.pop("TZ")
+            else:
+                os.environ["TZ"] = env_tz
+            time.tzset()
+        assert [g["stamp"] for g in got] == expected
+    utc = [g["when"] for g in ask(harness, "format", cases, tz="UTC")]
+    assert utc == ["Today 13:13", "Yesterday 14:13", "Tomorrow 14:13", "Fri 14:13",
+                   "12 Aug 14:13", "17 Aug 2025", "Today 14:13"]
+
+
+# --- reading status.json -------------------------------------------------------------------
+
+@needs_swift
+def test_status_files_that_could_fool_the_app_are_refused(harness, tmp_path):
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"schema": 1}))
+    os.chmod(good, 0o600)
+    newer = tmp_path / "newer.json"
+    newer.write_text(json.dumps({"schema": 2}))
+    os.chmod(newer, 0o600)
+    link = tmp_path / "link.json"
+    link.symlink_to(good)
+    shared = tmp_path / "shared.json"
+    shared.write_text(json.dumps({"schema": 1}))
+    os.chmod(shared, 0o666)
+    big = tmp_path / "big.json"
+    big.write_text('{"schema": 1, "x": "' + "a" * (1 << 20) + '"}')
+    os.chmod(big, 0o600)
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo, 0o600)
+    folder = tmp_path / "folder.json"
+    folder.mkdir()
+    garbage = tmp_path / "garbage.json"
+    garbage.write_text("{not json")
+    os.chmod(garbage, 0o600)
+    paths = [good, newer, link, shared, big, fifo, folder, garbage, tmp_path / "missing.json",
+             Path("/etc/hosts")]
+    assert ask(harness, "load", None, *map(str, paths)) == [
+        "loaded", "newer 2", "unreadable: it isn't a plain file",
+        "unreadable: other users can change it", "unreadable: it is too large",
+        "unreadable: it isn't a plain file", "unreadable: it isn't a plain file",
+        "unreadable: it isn't a status document", "missing",
+        "unreadable: it belongs to another user"]
+
+
+@needs_swift
+def test_the_real_status_document_loads(harness, hearth_home):
+    with Store() as store:
+        seed_cards(store, 2)
+        status.publish(config.load(), store)
+    assert ask(harness, "load", None, str(status.status_path())) == ["loaded"]
+
+
+# --- what the menu shows --------------------------------------------------------------------
+
+def install_plist(hearth_home):
+    path = scheduler.plist_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps({"Label": scheduler.LABEL,
+                                     "StartCalendarInterval": {"Hour": 3, "Minute": 0}}))
+    os.utime(path, (NOW - 3 * 86400, NOW - 3 * 86400))
+
+
+def seed_cards(store, n, **kw):
+    ids = []
+    for i in range(n):
+        ids.append(store.add_card(
+            title=kw.get("title", f"Card {i}"), why="Because", action_type="create_note",
+            params={"title": f"Note {i}", "body": "Body"}, sources=["notes:1"],
+            fingerprint=f"fp{i}", expires_at=kw.get("expires_at", NOW + 7 * 86400)))
+    return ids
+
+
+def good_doc(store, cards=2):
+    """A healthy Hearth: the job installed, a successful nightly run an hour ago."""
+    install_plist(None)
+    run_id = store.start_run("nightly", pid=None)
+    store.finish_run(run_id, "ok", {"summary": ["Read 12 new item(s): kept 5, junk 7, "
+                                                "sensitive 0.", "cards: 2 new, 0 already "
+                                                "suggested"]})
+    store.conn.execute("UPDATE runs SET started_at=?, finished_at=? WHERE id=?",
+                       (NOW - 3700, NOW - 3600, run_id))
+    store.conn.commit()
+    seed_cards(store, cards)
+    return status.snapshot(config.load(), store, now=NOW)
+
+
+def healthy(**kw):
+    return {"now": NOW, "nightly_plist": True, "job_loaded": True, **kw}
+
+
+def menu(harness, *cases):
+    return ask(harness, "menu", [{"status": s, "live": live} for s, live in cases], tz="UTC")
+
+
+@needs_swift
+def test_the_menu_for_a_healthy_hearth_with_cards(harness, hearth_home):
+    with Store() as store:
+        doc = good_doc(store)
+    [m] = menu(harness, (doc, healthy()))
+    assert m["icon"] == "cards" and m["count"] == 2 and m["warnings"] == []
+    assert m["header"] == ["Last run: Today 13:13 · nightly job · ok"]
+    assert m["summary"] == ["Read 12 new item(s): kept 5, junk 7, sensitive 0.",
+                            "cards: 2 new, 0 already suggested"]
+    assert m["next"] == "Next nightly run: tomorrow 03:00 (on AC power)"
+    assert [c["title"] for c in m["cards"]] == ["Card 1", "Card 0"]     # newest first
+    card = m["cards"][0]
+    assert card["verb"] == "Save note" and card["consequence"].startswith("Saves a note")
+    assert ["From", "Apple Notes"] in card["details"]
+    assert ["Expires", "28 Sep 14:13"] in card["details"]
+    assert m["notes"] == "none" and m["more"] == 0
+
+
+@needs_swift
+def test_the_menu_follows_the_live_facts(harness, hearth_home):
+    with Store() as store:
+        doc = good_doc(store)
+        doc_running = json.loads(json.dumps(doc))
+        doc_running["run"]["active"] = {"pid": 4242, "origin": "nightly",
+                                        "step": "reading and triaging", "since": NOW - 60}
+    not_loaded, running, dead, off, outdated, woke = menu(
+        harness,
+        (doc, healthy(job_loaded=False)),
+        (doc_running, healthy(active_alive=True)),
+        (doc_running, healthy(active_alive=False)),
+        (doc, healthy(nightly_plist=False)),
+        (doc, healthy(app_hash="000000000000")),
+        (doc, healthy(now=NOW + 30 * 3600, woke_at=NOW + 30 * 3600 - 60)))
+    assert not_loaded["icon"] == "attention" and not_loaded["next"] == "Nightly run: not loaded"
+    assert [w["id"] for w in not_loaded["warnings"]] == ["job-not-loaded"]
+    assert running["icon"] == "running"
+    assert running["header"][0] == "Running now: nightly job, since 14:12 · reading and triaging"
+    assert dead["icon"] == "cards" and not dead["header"][0].startswith("Running")
+    assert off["icon"] == "attention" and [w["id"] for w in off["warnings"]] == ["job-off"]
+    assert outdated["icon"] == "cards"                         # info doesn't raise the flag
+    assert [(w["id"], w["level"]) for w in outdated["warnings"]] == [("app-outdated", "info")]
+    assert woke["warnings"] == []                               # just woke: overdue waits
+
+
+@needs_swift
+def test_expired_and_unlisted_cards(harness, hearth_home):
+    with Store() as store:
+        doc = good_doc(store, cards=0)
+        seed_cards(store, 25)
+        doc = status.snapshot(config.load(), store, now=NOW)
+    assert len(doc["cards"]) == 20 and doc["counts"]["cards"] == 25
+    doc["cards"][0]["expires_at"] = NOW - 1               # expired since the snapshot
+    [m] = menu(harness, (doc, healthy()))
+    assert len(m["cards"]) == 19 and m["more"] == 5 and m["count"] == 24
+
+
+@needs_swift
+def test_spoofed_text_is_cleaned_even_if_python_let_it_through(harness, hearth_home):
+    """status.json is already clean; this is the second line of defence."""
+    with Store() as store:
+        doc = good_doc(store, cards=1)
+    card = doc["cards"][0]
+    card["title"] = "Pay‮ the bill" + "".join(chr(0xE0000 + ord(c)) for c in "evil")
+    card["why"] = "See￼︁ you"
+    card["preview"] = [["Link", "https://evil.example/⁦x"]]
+    card["consequence"] = "Opens​ evil"
+    doc["attention"] = [{"id": "source:notes", "level": "warn", "text": "notes‮: x",
+                         "fix": ""}]
+    [m] = menu(harness, (doc, healthy()))
+    shown = m["cards"][0]
+    assert shown["title"] == "Pay the bill" and shown["why"] == "See you"
+    assert shown["details"][0] == ["Link", "https://evil.example/x"]
+    assert shown["consequence"] == "Opens evil"
+    assert m["warnings"][0]["text"] == "notes: x"
+
+
+@needs_swift
+def test_where_the_notes_button_goes(harness, hearth_home, tmp_path):
+    with Store() as store:
+        doc = good_doc(store)
+    shown, protected, odd = (json.loads(json.dumps(doc)) for _ in range(3))
+    shown["kb"] = {"path": str(tmp_path / "Hearth Knowledge"), "exists": True,
+                   "protected": False}
+    protected["kb"] = {"path": str(tmp_path / "Desktop" / "kb"), "exists": True,
+                       "protected": True}
+    odd["kb"] = {"path": "../../Applications/Evil.app", "exists": True, "protected": False}
+    got = menu(harness, (shown, healthy()), (protected, healthy()), (odd, healthy()))
+    assert [m["notes"] for m in got] == [f"open:{tmp_path / 'Hearth Knowledge'}", "protected",
+                                         "none"]
+
+
+@needs_swift
+def test_no_status_means_attention(harness):
+    [m] = menu(harness, (None, {"now": NOW}))
+    assert m["icon"] == "attention" and [w["id"] for w in m["warnings"]] == ["status-missing"]
+    assert m["cards"] == [] and m["count"] == 0
+
+
+# --- what it draws ------------------------------------------------------------------------------
+
+@needs_swift
+def test_every_state_renders(renderer, hearth_home, tmp_path):
+    with Store() as store:
+        doc = good_doc(store, cards=3)
+    running = json.loads(json.dumps(doc))
+    running["run"]["active"] = {"pid": 1, "origin": "nightly", "step": "updating the "
+                                "knowledge base", "since": NOW - 60}
+    spoofed = json.loads(json.dumps(doc))
+    spoofed["cards"][0]["title"] = "Pay‮ the bill‍‌" + "\U000e0041" * 30
+    spoofed["cards"][0]["preview"] = [["Link", "https://аpple.com/⁦login"]]
+    ok = json.loads(json.dumps(doc))
+    ok["cards"], ok["counts"]["cards"] = [], 0
+    cases = [
+        {"name": "ok", "status": ok, "live": healthy()},
+        {"name": "cards", "status": doc, "live": healthy()},
+        {"name": "running", "status": running, "live": healthy(active_alive=True)},
+        {"name": "not-loaded", "status": doc, "live": healthy(job_loaded=False)},
+        {"name": "overdue", "status": doc, "live": healthy(now=NOW + 40 * 3600)},
+        {"name": "spoofed", "status": spoofed, "live": healthy()},
+        {"name": "missing", "status": None, "live": {"now": NOW}},
+    ]
+    out = Path(os.environ.get("HEARTH_RENDER_OUT") or tmp_path / "png")
+    out.mkdir(parents=True, exist_ok=True)
+    spec = tmp_path / "cases.json"
+    spec.write_text(json.dumps(cases))
+    proc = subprocess.run([str(renderer), str(spec), str(out)], capture_output=True, text=True,
+                          timeout=120, env={**os.environ, "TZ": "UTC"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    sizes = json.loads(proc.stdout.strip().splitlines()[-1])
+    for case in cases:
+        for suffix in ("", "-icon"):
+            png = out / f"{case['name']}{suffix}.png"
+            data = png.read_bytes()
+            assert data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) > 500, png
+            assert sizes[f"{case['name']}{suffix}"] == len(data)
+    # More to show makes a taller picture: the cards and warnings are really drawn.
+    height = lambda name: int.from_bytes((out / f"{name}.png").read_bytes()[20:24], "big")  # noqa: E731
+    assert height("cards") > height("ok") and height("not-loaded") > height("cards")
+
+
+# --- the real app: compiled, signed, checked, never run ------------------------------------
+
+@pytest.fixture(scope="session")
+def real_builds(tmp_path_factory):
+    """The app built twice, in two unrelated folders, with the real compiler and codesign."""
+    if not _can_compile():
+        pytest.skip("needs macOS with the Swift compiler")
+    stages = [tmp_path_factory.mktemp("stage-a"),
+              tmp_path_factory.mktemp("elsewhere") / "deeper" / "stage-b"]
+    for stage in stages:
+        stage.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(2) as pool:
+        return list(pool.map(menubar.build, stages))
+
+
+@needs_swift
+def test_the_real_build_is_signed_hardened_and_asks_for_nothing(real_builds):
+    bundle = real_builds[0]
+    assert subprocess.run([menubar.CODESIGN, "--verify", "--strict", str(bundle)],
+                          capture_output=True).returncode == 0
+    plist = bundle / "Contents" / "Info.plist"
+    assert subprocess.run([menubar.PLUTIL, "-lint", str(plist)],
+                          capture_output=True).returncode == 0
+    info = plistlib.loads(plist.read_bytes())
+    assert info["HearthSourceHash"] == menubar.source_hash()
+    assert info["LSUIElement"] is True and info["CFBundleExecutable"] == "HearthMenu"
+    assert not [k for k in info if k.startswith("NS") and k.endswith("UsageDescription")]
+    signed = menubar.signature(bundle)
+    assert "runtime" in signed["flags"] and "adhoc" in signed["flags"]
+    assert signed["entitlements"] is False
+    assert sorted(p.name for p in (bundle / "Contents").iterdir()) == \
+        ["Info.plist", "MacOS", "_CodeSignature"]
+
+
+@needs_swift
+def test_the_same_source_builds_the_same_app_anywhere(real_builds):
+    first, second = (menubar.signature(b)["cdhash"] for b in real_builds)
+    assert first and first == second
+
+
+# --- what the source may do (the app's whole reach, checked statically) ----------------------
+
+def sources():
+    """Every Swift file's code, without its comments (which may name what the code avoids)."""
+    return {p.relative_to(SOURCE).as_posix(): re.sub(r"//.*", "", p.read_text())
+            for p in SOURCE.glob("*/*.swift")}
+
+
+def test_only_system_code_reaches_outside_the_app():
+    for name, text in sources().items():
+        if not name.startswith("System/"):
+            for word in ("Process", "NSWorkspace", "URLSession", "NSAppleScript", "NSPasteboard",
+                         "import Network", "import WebKit"):
+                assert not re.search(rf"\b{word}\b", text), f"{word} in {name}"
+    for name, text in sources().items():
+        for word in ("URLSession", "NWConnection", "import Network", "import WebKit", "NSTask",
+                     "launchPath", "posix_spawn", "execv", "popen(", "system(", "dlopen",
+                     "NSAppleScript", "osascript", "/bin/sh", "/bin/zsh", "python",
+                     "NSPasteboard", "CFSocket"):
+            assert word not in text, f"{word} in {name}"
+
+
+def test_the_only_program_is_launchctl_print_for_the_nightly_job():
+    all_text = "\n".join(sources().values())
+    assert all_text.count("executableURL") == 1
+    text = sources()["System/Launchctl.swift"]
+    assert 'process.executableURL = URL(fileURLWithPath: "/bin/launchctl")' in text
+    literals = set(re.findall(r'"((?:[^"\\]|\\.)*)"', text))
+    assert literals == {"/bin/launchctl", "print", r"gui/\(getuid())/\(Labels.nightly)"}
+    labels = re.findall(r'"(ai\.hearth\.[a-z]+)"', all_text)
+    assert labels == ["ai.hearth.nightly"]
+
+
+def test_nothing_is_opened_but_the_notes_folder_and_the_log():
+    uses = [(name, line.strip()) for name, text in sources().items()
+            for line in text.splitlines() if "NSWorkspace" in line]
+    assert {name for name, _ in uses} == {"System/Opener.swift", "System/HearthApp.swift"}
+    calls = [line for _, line in uses if "NSWorkspace.shared." in line]
+    assert sorted(calls) == sorted([
+        "NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)",
+        "NSWorkspace.shared.open(url)",
+        "wakeObserver = NSWorkspace.shared.notificationCenter.addObserver("])
+    app = sources()["System/HearthApp.swift"]
+    assert re.findall(r"Opener\.\w+\([^)]*\)", app) == ["Opener.revealFolder(path)",
+                                                        "Opener.openLog(paths.nightlyLog)"]
+
+
+def test_card_text_is_never_markdown_or_a_link():
+    for name, text in sources().items():
+        for word in ("LocalizedStringKey(", "AttributedString(markdown", "Link(", "openURL",
+                     "onOpenURL", "NSAttributedString(html"):
+            assert word not in text, f"{word} in {name}"
+        for match in re.finditer(r"\bText\(", text):
+            after = text[match.end():].lstrip()
+            assert after.startswith(("verbatim:", '"')), f"{name}: Text({after[:30]}"
+            if after.startswith('"'):
+                literal = re.match(r'"((?:[^"\\]|\\.)*)"', after).group(1)
+                assert "\\(" not in literal, f"{name}: interpolation in Text({literal})"
+
+
+# --- the builder, with stand-in tools ------------------------------------------------------------
+
+class FakeTools:
+    """Stands in for xcode-select, swiftc, plutil, codesign and launchctl; records every call."""
+
+    def __init__(self, **kw):
+        self.calls = []
+        self.xcode = kw.get("xcode", 0)
+        self.compile_error = kw.get("compile_error")
+        self.verify = list(kw.get("verify", []))     # codes for the next --verify calls
+        self.flags = kw.get("flags", "adhoc,runtime")
+        self.entitlements = kw.get("entitlements", b"")
+        self.loaded = kw.get("loaded", True)
+        self.kickstart = kw.get("kickstart", 0)
+        self.bootstrap = kw.get("bootstrap", 0)
+
+    def __call__(self, args, **kw):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        done = lambda code, out="", err="": subprocess.CompletedProcess(args, code, out, err)  # noqa: E731
+        if args[0] == menubar.XCODE_SELECT:
+            return done(self.xcode, b"/Library/Developer/CommandLineTools\n")
+        if args[0] == menubar.SWIFTC:
+            if self.compile_error:
+                return done(1, "", self.compile_error)
+            Path(args[args.index("-o") + 1]).write_bytes(b"\xcf\xfa\xed\xfe not really")
+            return done(0)
+        if args[0] == menubar.PLUTIL:
+            return done(0, "OK")
+        if args[0] == menubar.CODESIGN:
+            if "--verify" in args:
+                code = self.verify.pop(0) if self.verify else 0
+                return done(code, "", "" if code == 0 else "invalid signature")
+            if "--entitlements" in args:
+                return done(0, self.entitlements, b"")
+            if "-d" in args:
+                return done(0, "", f"CodeDirectory v=20500 flags=0x10002({self.flags}) "
+                                   "hashes=1\nCDHash=0123abcd\n")
+            return done(0)
+        if args[0] == agents.LAUNCHCTL:
+            verb = args[1]
+            code = {"print": 0 if self.loaded else 113, "kickstart": self.kickstart,
+                    "bootstrap": self.bootstrap, "load": self.bootstrap}.get(verb, 0)
+            return done(code, "", "" if code == 0 else "Bootstrap failed: 5")
+        raise AssertionError(f"a test ran an unexpected program: {args}")
+
+    def by(self, program):
+        return [c for c in self.calls if c[0] == program]
+
+    @property
+    def verbs(self):
+        return [c[1] for c in self.by(agents.LAUNCHCTL)]
+
+
+@pytest.fixture
+def tools(monkeypatch, tmp_path):
+    swiftc = tmp_path / "swiftc"
+    swiftc.write_text("")
+    monkeypatch.setattr(menubar, "SWIFTC", str(swiftc))
+    monkeypatch.setattr(menubar.platform, "mac_ver", lambda: ("26.3.1", ("", "", ""), "arm64"))
+    monkeypatch.setattr(menubar.sys, "platform", "darwin")
+    return FakeTools()
+
+
+def copy_source(tmp_path) -> Path:
+    root = tmp_path / "src"
+    shutil.copytree(SOURCE, root)
+    return root
+
+
+def test_install_builds_signs_and_starts_at_login(tools, hearth_home):
+    done = menubar.install(runner=tools)
+    assert done.built and done.bundle == menubar.bundle_path()
+    [compile_args] = tools.by(menubar.SWIFTC)
+    assert compile_args[:9] == [menubar.SWIFTC, "-O", "-swift-version", "5", "-module-name",
+                                "Hearth", "-target", f"{menubar.arch()}-apple-macos14.0", "-o"]
+    # Built in a private stage, then swapped in whole.
+    stage = re.fullmatch(re.escape(str(menubar.app_dir())) + r"/(\.build-[0-9a-f]{12})/"
+                         r"Hearth\.app/Contents/MacOS/HearthMenu", compile_args[9])
+    assert stage, compile_args[9]
+    assert compile_args[10:] == [str(p) for p in menubar.app_sources()]
+    assert not [a for a in compile_args if "/Tests/" in a or "/Render/" in a]
+    assert [menubar.CODESIGN, "--force", "--sign", "-", "--options", "runtime",
+            "--timestamp=none", "--identifier", "ai.hearth.menubar",
+            str(menubar.app_dir() / stage.group(1) / "Hearth.app")] in tools.calls
+    info = plistlib.loads((done.bundle / "Contents" / "Info.plist").read_bytes())
+    assert info["HearthSourceHash"] == menubar.source_hash()
+    assert tools.verbs == ["bootout", "bootstrap"]
+    assert tools.by(agents.LAUNCHCTL)[-1][2:] == [agents.domain(), str(done.agent)]
+    assert json.loads(status.status_path().read_text())["app_source"] == menubar.source_hash()
+    assert stat.S_IMODE(os.stat(menubar.app_dir()).st_mode) == 0o700
+    assert [p.name for p in menubar.app_dir().iterdir()] == ["Hearth.app"]   # no leftovers
+
+
+def test_a_second_install_reuses_the_app(tools, hearth_home):
+    menubar.install(runner=tools)
+    tools.calls.clear()
+    done = menubar.install(runner=tools)
+    assert not done.built and not tools.by(menubar.SWIFTC)
+    assert tools.verbs == ["bootout", "bootstrap"]           # the login item is refreshed
+
+
+def test_a_source_change_rebuilds_and_replaces_the_old_app(tools, hearth_home, tmp_path):
+    root = copy_source(tmp_path)
+    menubar.install(runner=tools, root=root)
+    old = menubar.installed_hash()
+    marker = menubar.executable_path()
+    marker.write_bytes(b"old build")
+    (root / "UI" / "MenuView.swift").write_text("// changed\n")
+    tools.calls.clear()
+    done = menubar.install(runner=tools, root=root)
+    assert done.built and menubar.installed_hash() not in (None, old)
+    assert menubar.executable_path().read_bytes() != b"old build"
+    assert [p.name for p in menubar.app_dir().iterdir()] == ["Hearth.app"]
+
+
+def test_force_rebuilds(tools, hearth_home):
+    menubar.install(runner=tools)
+    tools.calls.clear()
+    assert menubar.install(force=True, runner=tools).built and tools.by(menubar.SWIFTC)
+
+
+def test_a_compile_error_is_reported_and_the_old_app_stays(tools, hearth_home):
+    menubar.install(runner=tools)
+    before = menubar.executable_path().read_bytes()
+    tools.compile_error = ("/Users/x/hearth/native/menubar/UI/MenuView.swift:12:5: error: "
+                           "cannot find 'Foo' in scope\n    Foo()\n")
+    with pytest.raises(menubar.AppError, match="cannot find 'Foo' in scope") as e:
+        menubar.install(force=True, runner=tools)
+    assert "/Users/x" not in str(e.value)
+    assert menubar.executable_path().read_bytes() == before
+    assert [p.name for p in menubar.app_dir().iterdir()] == ["Hearth.app"]
+    assert tools.verbs == ["bootout", "bootstrap"]             # only from the first install
+
+
+@pytest.mark.parametrize("what, expected", [
+    ("no compiler", "Command Line Tools"),
+    ("no tools", "Command Line Tools"),
+    ("old macOS", "needs macOS 14 or later"),
+    ("protected", "which macOS protects"),
+])
+def test_what_stops_an_install_early(tools, hearth_home, monkeypatch, what, expected):
+    if what == "no compiler":
+        monkeypatch.setattr(menubar, "SWIFTC", str(hearth_home / "missing-swiftc"))
+    elif what == "no tools":
+        tools.xcode = 2
+    elif what == "old macOS":
+        monkeypatch.setattr(menubar.platform, "mac_ver", lambda: ("13.6", ("", "", ""), "arm64"))
+    else:
+        monkeypatch.setenv("HEARTH_HOME", str(hearth_home / "Desktop" / "hearth"))
+    with pytest.raises(menubar.AppError, match=expected):
+        menubar.install(runner=tools)
+    assert not tools.by(menubar.SWIFTC) and not tools.verbs
+
+
+def test_a_signature_without_the_hardened_runtime_is_refused(tools, hearth_home):
+    tools.flags = "adhoc"
+    with pytest.raises(menubar.AppError, match="hardened runtime"):
+        menubar.install(runner=tools)
+    assert not menubar.bundle_path().exists()
+
+
+def test_entitlements_are_refused(tools, hearth_home):
+    tools.entitlements = b"<plist><dict><key>com.apple.security.x</key><true/></dict></plist>"
+    with pytest.raises(menubar.AppError, match="no entitlements"):
+        menubar.install(runner=tools)
+
+
+@pytest.mark.parametrize("plant", ["symlink", "group-writable", "bad-signature", "no-hash"])
+def test_an_app_hearth_did_not_build_is_not_trusted_and_gets_replaced(tools, hearth_home,
+                                                                      tmp_path, plant):
+    menubar.install(runner=tools)
+    bundle = menubar.bundle_path()
+    elsewhere = tmp_path / "Elsewhere.app"
+    if plant == "symlink":
+        shutil.move(bundle, elsewhere)
+        bundle.symlink_to(elsewhere)
+    elif plant == "group-writable":
+        os.chmod(menubar.executable_path(), 0o775)
+    elif plant == "bad-signature":
+        tools.verify = [1, 1]                  # this check, and the install's own look
+    else:
+        plist = bundle / "Contents" / "Info.plist"
+        plist.write_bytes(plistlib.dumps({"CFBundleExecutable": "HearthMenu"}))
+    assert not (menubar.trusted(runner=tools)
+                and menubar.installed_hash() == menubar.source_hash())
+    tools.calls.clear()
+    assert menubar.install(runner=tools).built
+    assert not menubar.bundle_path().is_symlink() and menubar.trusted(runner=tools)
+    if plant == "symlink":
+        assert elsewhere.exists()                   # the link was replaced, not followed
+
+
+def test_leftovers_from_a_killed_install_are_removed_when_old(tools, hearth_home):
+    folder = menubar.app_dir()
+    config.ensure_private_dir(config.data_dir())
+    config.ensure_private_dir(folder)
+    old_stage, young_stage = folder / ".build-0123456789ab", folder / ".build-ba9876543210"
+    old_app, other = folder / ".Hearth.app.old-123", folder / "keep-me"
+    for path in (old_stage, young_stage, old_app, other):
+        path.mkdir()
+    long_ago = time.time() - menubar.COMPILE_TIMEOUT - 60
+    for path in (old_stage, old_app, other):
+        os.utime(path, (long_ago, long_ago))
+    menubar.install(runner=tools)
+    assert sorted(p.name for p in folder.iterdir()) == sorted(
+        ["Hearth.app", young_stage.name, other.name])
+
+
+def test_the_source_hash_covers_the_app_and_nothing_else(tmp_path):
+    root = copy_source(tmp_path)
+    assert menubar.source_hash(root) == menubar.source_hash()      # wherever the repo is
+    (root / "Tests" / "main.swift").write_text("// tests changed\n")
+    (root / "Render" / "main.swift").write_text("// render changed\n")
+    assert menubar.source_hash(root) == menubar.source_hash()
+    (root / "Core" / "Menu.swift").write_text((root / "Core" / "Menu.swift").read_text() + " ")
+    assert menubar.source_hash(root) != menubar.source_hash()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(menubar.AppError, match="missing"):
+        menubar.source_hash(empty)
+
+
+# --- the login item ---------------------------------------------------------------------------------
+
+def test_the_login_item(hearth_home):
+    data = menubar.build_agent()
+    assert data["Label"] == "ai.hearth.menubar"
+    assert data["ProgramArguments"] == [str(menubar.executable_path())]
+    assert data["RunAtLoad"] is True and data["KeepAlive"] == {"Crashed": True}
+    assert data["ThrottleInterval"] == 30 and data["LimitLoadToSessionType"] == "Aqua"
+    assert data["ProcessType"] == "Interactive"
+    assert data["EnvironmentVariables"] == {"HEARTH_HOME": str(hearth_home)}
+    assert data["StandardOutPath"].endswith("logs/menubar.log")
+    assert "Desktop" not in data["WorkingDirectory"]
+    path = menubar.agent_path()
+    assert "LaunchAgents" in str(path) and "LaunchDaemons" not in str(path)
+    text = plistlib.dumps(data).decode().lower()
+    for word in ("sudo", "root", "username", "python", "osascript"):
+        assert word not in text
+
+
+def test_uninstall_removes_the_app_but_not_the_nightly_job(tools, hearth_home):
+    config.write_default()
+    scheduler.install(config.load(), runner=FakeLaunchctl())
+    menubar.install(runner=tools)
+    tools.calls.clear()
+    assert menubar.uninstall(runner=tools)
+    assert tools.verbs == ["bootout"] and tools.calls[0][2].endswith("/ai.hearth.menubar")
+    assert not menubar.agent_path().exists() and not menubar.app_dir().exists()
+    assert not status.status_dir().exists()
+    assert scheduler.plist_path().exists()
+    assert not menubar.uninstall(runner=tools)                    # nothing left to remove
+
+
+def test_open_starts_it_or_says_it_is_not_installed(tools, hearth_home):
+    assert not menubar.open_app(runner=FakeTools(kickstart=113))
+    menubar.install(runner=tools)
+    tools.calls.clear()
+    assert menubar.open_app(runner=tools) and tools.verbs == ["kickstart"]
+    quitted = FakeTools(kickstart=113)                            # after a logout, say
+    assert menubar.open_app(runner=quitted)
+    assert quitted.verbs == ["kickstart", "bootout", "bootstrap"]
+
+
+def test_wipe_removes_the_app_too(tools, hearth_home, monkeypatch, capsys):
+    config.write_default()
+    menubar.install(runner=tools)
+    monkeypatch.setattr(subprocess, "run", tools)
+    tools.calls.clear()
+    assert cli.main(["wipe", "--yes"]) == 0
+    assert "the menu-bar app and its login item" in capsys.readouterr().out
+    assert [c[2].rsplit("/", 1)[-1] for c in tools.by(agents.LAUNCHCTL)] == \
+        ["ai.hearth.nightly", "ai.hearth.menubar"]
+    assert not menubar.agent_path().exists() and not config.data_dir().exists()
+
+
+# --- `hearth app` and `hearth doctor` ---------------------------------------------------------------
+
+def test_hearth_app_commands(tools, hearth_home, monkeypatch, capsys):
+    monkeypatch.setattr(subprocess, "run", tools)
+    assert cli.main(["app"]) == 0
+    assert "isn't installed" in capsys.readouterr().out
+    assert cli.main(["app", "install"]) == 0
+    out = capsys.readouterr().out
+    assert "Built and installed" in out and "holds no macOS permissions" in out
+    assert cli.main(["app", "install"]) == 0
+    assert "Already up to date" in capsys.readouterr().out
+    assert cli.main(["app"]) == 0
+    assert "installed, up to date, starts at login" in capsys.readouterr().out
+    tools.loaded = False
+    assert cli.main(["app"]) == 1
+    assert "login item isn't loaded" in capsys.readouterr().out
+    assert cli.main(["app", "open"]) == 0
+    assert cli.main(["app", "uninstall"]) == 0
+    assert "removed" in capsys.readouterr().out
+    tools.kickstart = 113                                       # nothing loaded any more
+    assert cli.main(["app", "open"]) == 1
+
+
+def test_hearth_app_install_reports_a_failure(tools, hearth_home, monkeypatch, capsys):
+    monkeypatch.setattr(subprocess, "run", tools)
+    tools.compile_error = "x.swift:1:1: error: boom"
+    assert cli.main(["app", "install"]) == 1
+    assert "Could not install the menu-bar app: couldn't build the menu-bar app: boom" in \
+        capsys.readouterr().err
+    tools.compile_error, tools.bootstrap = None, 5
+    assert cli.main(["app", "install"]) == 1
+    assert "macOS wouldn't start it" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("setup, level, words", [
+    ("none", doctor.OK, "not installed"),
+    ("installed", doctor.OK, "installed and up to date"),
+    ("untrusted", doctor.WARN, "isn't one Hearth built"),
+    ("outdated", doctor.WARN, "out of date"),
+    ("not loaded", doctor.WARN, "won't start at login"),
+    ("no agent", doctor.WARN, "won't start at login"),
+    ("no app", doctor.WARN, "app is missing"),
+])
+def test_the_doctor_check(tools, hearth_home, tmp_path, setup, level, words):
+    if setup != "none":
+        menubar.install(runner=tools)
+    if setup == "untrusted":
+        tools.verify = [1]
+    elif setup == "outdated":
+        plist = menubar.bundle_path() / "Contents" / "Info.plist"
+        plist.write_bytes(plistlib.dumps(menubar.info_plist("000000000000")))
+    elif setup == "not loaded":
+        tools.loaded = False
+    elif setup == "no agent":
+        menubar.agent_path().unlink()
+    elif setup == "no app":
+        shutil.rmtree(menubar.bundle_path())
+    check = doctor.check_menubar(runner=tools)
+    assert check.status == level and words in check.detail, check
+
+
+def test_status_publishes_the_app_source(hearth_home):
+    with Store() as store:
+        snap = status.snapshot(config.load(), store)
+    assert snap["app_source"] == menubar.source_hash()
+    assert re.fullmatch(r"[0-9a-f]{12}", snap["app_source"])

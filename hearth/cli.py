@@ -615,17 +615,84 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_app(args: argparse.Namespace) -> int:
+    """The menu-bar app: build and install it, start it, remove it, or say how it is."""
+    from . import menubar
+
+    if args.action == "install":
+        print("Building the menu-bar app on this Mac (about 10 s the first time)…", flush=True)
+        try:
+            done = menubar.install(force=args.force)
+        except menubar.AppError as e:
+            print(f"Could not install the menu-bar app: {e}", file=sys.stderr)
+            return 1
+        except RuntimeError as e:                    # launchctl refused the login item
+            print(f"The app was built, but macOS wouldn't start it: {e}", file=sys.stderr)
+            return 1
+        print(("Built and installed" if done.built else "Already up to date")
+              + f" in {done.seconds:.0f} s. Look for the flame in the menu bar.")
+        print(f"  app:        {done.bundle}")
+        print(f"  login item: {done.agent} (starts it when you log in)")
+        print("  It holds no macOS permissions: it reads Hearth's status file and asks launchd "
+              "whether the nightly job is loaded, nothing else.")
+        print("  Quit it from its menu; `hearth app open` starts it again, "
+              "`hearth app uninstall` removes it.")
+        return 0
+
+    if args.action == "uninstall":
+        removed = menubar.uninstall()
+        print("Menu-bar app removed." if removed else "The menu-bar app wasn't installed.")
+        return 0
+
+    if args.action == "open":
+        try:
+            started = menubar.open_app()
+        except RuntimeError as e:
+            print(f"macOS wouldn't start the menu-bar app: {e}", file=sys.stderr)
+            return 1
+        if not started:
+            print("The menu-bar app isn't installed. Add it with `hearth app install`.")
+            return 1
+        print("Started the menu-bar app.")
+        return 0
+
+    state = menubar.app_status()
+    if not state["installed"] and not state["agent"]:
+        print("The menu-bar app isn't installed. Add it with `hearth app install`.")
+        return 0
+    print(f"Menu-bar app: {state['bundle']}")
+    problems = []
+    if not state["installed"]:
+        problems.append("the app is missing (its login item is still there)")
+    elif not state["trusted"]:
+        problems.append("the app there isn't one Hearth built, or its signature is broken")
+    elif state["current"] is False:
+        problems.append("it is out of date")
+    if not state["agent"]:
+        problems.append("it isn't set to start at login")
+    elif state["loaded"] is False:
+        problems.append("its login item isn't loaded")
+    for problem in problems:
+        print(f"  ! {problem}")
+    if problems:
+        print("  → `hearth app install` fixes this.")
+        return 1
+    print("  installed, up to date, starts at login")
+    print(f"  log: {state['log']}")
+    return 0
+
+
 def cmd_wipe(args: argparse.Namespace) -> int:
     import shutil
 
-    from . import scheduler
+    from . import menubar, scheduler
 
     cfg = config.load()
     targets = [config.data_dir()]
     if args.notes:
         targets.append(cfg.kb_dir)
     existing = [t for t in targets if t.exists()]
-    if not existing and not scheduler.installed():
+    if not existing and not scheduler.installed() and not menubar.installed():
         print("Nothing to remove.")
         return 0
 
@@ -634,6 +701,8 @@ def cmd_wipe(args: argparse.Namespace) -> int:
         print(f"  {t}")
     if scheduler.installed():
         print(f"  the nightly run ({scheduler.plist_path()})")
+    if menubar.installed():
+        print(f"  the menu-bar app and its login item ({menubar.agent_path()})")
     if not args.notes and cfg.kb_dir.exists():
         print(f"\nYour notes in {cfg.kb_dir} will be KEPT (use --notes to delete them too).")
     if not args.yes:
@@ -646,6 +715,7 @@ def cmd_wipe(args: argparse.Namespace) -> int:
             return 0
 
     scheduler.uninstall()
+    menubar.uninstall()
     for t in existing:
         shutil.rmtree(t, ignore_errors=True)
     print("Done. Hearth is back to a clean slate; `hearth init` starts again.")
@@ -837,6 +907,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", nargs="?", default="status",
                    choices=["status", "install", "uninstall"])
     s.set_defaults(func=cmd_schedule)
+
+    s = sub.add_parser("app", help="Hearth in the menu bar: install, open, remove, status")
+    s.add_argument("action", nargs="?", default="status",
+                   choices=["status", "install", "uninstall", "open"])
+    s.add_argument("--force", action="store_true", help="install: rebuild even if up to date")
+    s.set_defaults(func=cmd_app)
 
     s = sub.add_parser("config", help="bring your config file up to date with new settings")
     s.add_argument("action", nargs="?", default="update", choices=["update", "path"])

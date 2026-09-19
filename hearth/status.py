@@ -31,6 +31,7 @@ OVERDUE = 26 * 3600            # no successful run of any kind for this long
 NIGHTLY_MISSING = 50 * 3600    # the nightly job hasn't even tried for this long
 CRASH_GRACE = 300              # nightly.log written this long after the last recorded attempt
 WAKE_GRACE = 180               # launchd runs a missed 03:00 job at wake: give it a moment
+STUCK_AFTER = 600              # a card claimed this long ago never finished (cards.STUCK_AFTER)
 SUCCESS = ("ok", "partial")
 MAX_CARDS = 20
 PROTECTED = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
@@ -138,7 +139,7 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
         "schema": SCHEMA,
         "generated_at": now,
         "hearth_version": __version__,
-        "app_source": None,
+        "app_source": _app_source(),
         "kb": _kb(cfg),
         "schedule": schedule,
         "run": {
@@ -155,7 +156,21 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
         "attention": attention,
         "cards": _cards(cfg, store, now),   # listing marks expired cards: same clock as counts
         "counts": store.counts(now),
+        # Cards taken for running: ids and times only, so a stuck one can be pointed out.
+        "claimed": [{"id": c["id"], "claimed_at": c.get("claimed_at")}
+                    for c in store.list_cards("approved", now=now)],
     }
+
+
+def _app_source() -> str | None:
+    """The source hash the menu-bar app would be built from now: the app compares it with its
+    own and says when `hearth app install` would bring it up to date."""
+    from . import menubar
+
+    try:
+        return menubar.source_hash()
+    except (OSError, menubar.AppError):
+        return None
 
 
 def _cards(cfg: config.Config, store: Store, now: float | None = None) -> list[dict]:
@@ -266,6 +281,22 @@ def assess(snap: dict, job_loaded: bool | None, now: float, woke_at: float | Non
         out.append({"id": "interrupted", "level": "warn",
                     "text": f"A run was interrupted before it finished{when}.",
                     "fix": "hearth run"})
+    stuck = sorted(c["id"] for c in snap.get("claimed") or []
+                   if isinstance(c, dict) and type(c.get("id")) is int
+                   and type(c.get("claimed_at")) in (int, float)
+                   and now - c["claimed_at"] > STUCK_AFTER)
+    if len(stuck) == 1:
+        out.append({"id": "card-stuck", "level": "warn",
+                    "text": f"Card {stuck[0]} started running over 10 minutes ago and never "
+                            "finished.",
+                    "fix": "Check Reminders, Calendar or Mail for it, then "
+                           f"`hearth cards dismiss {stuck[0]}`."})
+    elif stuck:
+        out.append({"id": "card-stuck", "level": "warn",
+                    "text": f"Cards {', '.join(map(str, stuck))} started running over 10 "
+                            "minutes ago and never finished.",
+                    "fix": "Check Reminders, Calendar or Mail for them, then dismiss each with "
+                           "`hearth cards dismiss <id>`."})
     return sorted(out, key=lambda w: LEVELS.get(w.get("level"), 3))
 
 

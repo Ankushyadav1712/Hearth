@@ -7,27 +7,8 @@ import pytest
 
 from hearth import cli, config, scheduler
 from hearth.store import Store
+from fakes import FakeLaunchctl
 from test_kb import FakeWriterModel, seed
-
-
-class FakeLaunchctl:
-    """Records launchctl invocations and returns a canned result."""
-
-    def __init__(self, returncode=0, stderr=""):
-        self.calls = []
-        self.returncode = returncode
-        self.stderr = stderr
-
-    def __call__(self, args, **kw):
-        self.calls.append(args)
-        code = self.returncode
-        if args[1] == "bootout":       # "not loaded" is normal and ignored
-            code = 0 if self.returncode == 0 else 3
-        return subprocess.CompletedProcess(args, code, "", self.stderr)
-
-    @property
-    def verbs(self):
-        return [a[1] for a in self.calls]
 
 
 @pytest.fixture

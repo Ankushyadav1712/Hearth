@@ -19,15 +19,15 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config
+from . import agents, config
 
 LABEL = "ai.hearth.nightly"
-AGENTS = "Library/LaunchAgents"
+AGENTS = agents.AGENTS
 LOG_DIR = "logs"
 
 
 def plist_path(home: Path | None = None) -> Path:
-    return (home or Path.home()) / AGENTS / f"{LABEL}.plist"
+    return agents.plist_path(LABEL, home)
 
 
 def log_path() -> Path:
@@ -81,32 +81,20 @@ def power_state(runner=None) -> Power:
     return Power(False, "on battery")
 
 
-def _launchctl(args: list[str], runner=None) -> subprocess.CompletedProcess:
-    return (runner or subprocess.run)(["/bin/launchctl", *args], capture_output=True, text=True,
-                                      timeout=20)
-
-
-def domain() -> str:
-    return f"gui/{os.getuid()}"
+domain = agents.domain
 
 
 def install(cfg: config.Config, runner=None, home: Path | None = None) -> Path:
     path = plist_path(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
     log_path().parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(plistlib.dumps(build_plist(cfg)))
-    _launchctl(["bootout", f"{domain()}/{LABEL}"], runner)          # ignore "not loaded"
-    result = _launchctl(["bootstrap", domain(), str(path)], runner)
-    if result.returncode != 0:
-        legacy = _launchctl(["load", "-w", str(path)], runner)
-        if legacy.returncode != 0:
-            raise RuntimeError((result.stderr or legacy.stderr or "launchctl refused").strip())
+    agents.write_plist(path, build_plist(cfg))
+    agents.load(path, LABEL, runner)
     return path
 
 
 def uninstall(runner=None, home: Path | None = None) -> bool:
     path = plist_path(home)
-    _launchctl(["bootout", f"{domain()}/{LABEL}"], runner)
+    agents.unload(LABEL, runner)
     if path.exists():
         path.unlink()
         return True
@@ -126,7 +114,7 @@ def status(runner=None, home: Path | None = None) -> dict:
         when = data.get("StartCalendarInterval", {})
     except (OSError, ValueError):
         when = {}
-    loaded = _launchctl(["print", f"{domain()}/{LABEL}"], runner).returncode == 0
+    loaded = agents.loaded(LABEL, runner)
     return {
         "installed": True,
         "loaded": loaded,

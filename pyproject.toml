@@ -28,7 +28,7 @@ hearth = "hearth.cli:main"
 include = ["hearth*"]
 
 [tool.setuptools.package-data]
-hearth = ["web/static/*", "native/*.swift"]
+hearth = ["web/static/*", "native/*.swift", "native/menubar/*/*.swift"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
