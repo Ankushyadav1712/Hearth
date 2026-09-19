@@ -19,11 +19,12 @@ import sys
 from pathlib import Path
 
 # Programs that change the real Mac: the nightly job (launchctl), Reminders, Calendar and Mail
-# (osascript), the browser and Finder (open), the clipboard (pbcopy), and a few more that
-# Hearth must never run from a test.
+# (osascript), the browser and Finder (open), the clipboard (pbcopy), the menu-bar app
+# (HearthMenu: tests compile it, never run it), and a few more that Hearth must never run from a
+# test.
 REAL_EFFECTS = frozenset({"launchctl", "osascript", "open", "pbcopy", "pbpaste", "shortcuts",
                           "tccutil", "defaults", "killall", "ollama", "automator", "lsregister",
-                          "screencapture", "networksetup", "security"})
+                          "screencapture", "networksetup", "security", "hearthmenu"})
 # Programs that run other programs; for these, every word of the command line is checked.
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"})
 WRAPPERS = frozenset({"env", "nice", "nohup", "time", "sudo", "xargs", "command", "exec",

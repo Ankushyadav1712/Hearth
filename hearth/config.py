@@ -325,6 +325,43 @@ def load(path: Path | None = None) -> Config:
     return parse(raw)
 
 
+# Folders macOS protects: an app needs a permission to read what's inside them.
+PROTECTED_FOLDERS = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
+
+
+def protected_folder(path: Path, home: Path | None = None) -> Path | None:
+    """The protected folder (Desktop, Documents, Downloads, iCloud Drive) `path` is in, if it
+    is: by spelling, and by what the folders really are, so a link into one, a different
+    letter case (~/desktop) or another route to the same folder (/System/Volumes/Data/...)
+    counts too. Only the folders themselves and the path's own ancestors are looked at."""
+    home = home or home_dir()
+    folders = [home / name for name in PROTECTED_FOLDERS]
+    ids = {}
+    for folder in folders:
+        try:
+            st = os.stat(folder)
+        except (OSError, ValueError):
+            continue
+        ids[(st.st_dev, st.st_ino)] = folder
+    candidates = [Path(path)]
+    try:
+        candidates.append(Path(os.path.realpath(path)))
+    except (OSError, ValueError):
+        pass
+    for candidate in candidates:
+        for folder in folders:
+            if candidate == folder or folder in candidate.parents:
+                return folder
+        for place in (candidate, *candidate.parents):
+            try:
+                st = os.stat(place)
+            except (OSError, ValueError):
+                continue
+            if (st.st_dev, st.st_ino) in ids:
+                return ids[(st.st_dev, st.st_ino)]
+    return None
+
+
 def ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, DIR_MODE)

@@ -266,6 +266,29 @@ def _read_runs() -> tuple[dict | None, dict | None]:
         conn.close()
 
 
+def check_menubar(runner=None, home: Path | None = None) -> Check:
+    """The menu-bar app, if you installed it: one Hearth built, up to date, starting at login.
+    Read-only (codesign --verify, launchctl print)."""
+    from . import menubar
+
+    state = menubar.app_status(runner, home)
+    if not state["installed"] and not state["agent"]:
+        return Check("Menu-bar app", OK, "not installed (optional: `hearth app install`)")
+    if not state["installed"]:
+        return Check("Menu-bar app", WARN, "its login item is there but the app is missing",
+                     "Run `hearth app install`.")
+    if not state["trusted"]:
+        return Check("Menu-bar app", WARN,
+                     "the installed app isn't one Hearth built, or its signature is broken",
+                     "Run `hearth app install --force`.")
+    if state["current"] is False:
+        return Check("Menu-bar app", WARN, "out of date", "Run `hearth app install`.")
+    if not state["agent"] or state["loaded"] is False:
+        return Check("Menu-bar app", WARN, "installed, but it won't start at login",
+                     "Run `hearth app install`.")
+    return Check("Menu-bar app", OK, "installed and up to date")
+
+
 def check_kb_dir(cfg: config.Config) -> Check:
     kb = cfg.kb_dir
     if kb.exists():
@@ -284,6 +307,13 @@ def run_all() -> list[Check]:
     checks += check_ollama(cfg)
     if (ocr_check := check_text_recognition(cfg)) is not None:
         checks.append(ocr_check)
-    checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_nightly(cfg),
-               check_kb_dir(cfg)]
+    rest = [("Disk", check_disk), ("Full Disk Access", lambda: check_full_disk_access(cfg)),
+            ("Power", check_power), ("Nightly run", lambda: check_nightly(cfg)),
+            ("Menu-bar app", check_menubar), ("Knowledge base", lambda: check_kb_dir(cfg))]
+    for name, check in rest:
+        try:
+            checks.append(check())
+        except Exception as e:  # noqa: BLE001 - one broken check must not hide the others
+            checks.append(Check(name, FAIL, f"this check itself failed ({type(e).__name__})",
+                                "Please report it."))
     return checks

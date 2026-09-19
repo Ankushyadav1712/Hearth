@@ -17,13 +17,12 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import plistlib
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from . import __version__, config, runlock, scheduler
+from . import __version__, agents, config, runlock, scheduler
 from .store import Store
 
 SCHEMA = 1
@@ -31,9 +30,9 @@ OVERDUE = 26 * 3600            # no successful run of any kind for this long
 NIGHTLY_MISSING = 50 * 3600    # the nightly job hasn't even tried for this long
 CRASH_GRACE = 300              # nightly.log written this long after the last recorded attempt
 WAKE_GRACE = 180               # launchd runs a missed 03:00 job at wake: give it a moment
+STUCK_AFTER = 600              # a card claimed this long ago never finished (cards.STUCK_AFTER)
 SUCCESS = ("ok", "partial")
 MAX_CARDS = 20
-PROTECTED = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
 LEVELS = {"error": 0, "warn": 1, "info": 2}
 
 
@@ -70,22 +69,21 @@ def _run_view(row: dict | None) -> dict | None:
 
 def _schedule(cfg: config.Config) -> dict:
     path = scheduler.plist_path()
-    info = {"installed": path.exists(), "plist_mtime": None, "hour": None, "minute": None,
-            "require_ac_power": cfg.schedule.require_ac_power}
+    info = {"installed": os.path.lexists(path), "plist_mtime": None, "hour": None,
+            "minute": None, "require_ac_power": cfg.schedule.require_ac_power}
     if info["installed"]:
         try:
             info["plist_mtime"] = path.stat().st_mtime
-            when = plistlib.loads(path.read_bytes()).get("StartCalendarInterval", {})
-            info["hour"], info["minute"] = when.get("Hour"), when.get("Minute")
-        except (OSError, ValueError, AttributeError):
+        except OSError:
             pass
+        # A damaged or odd plist: installed, time unknown.
+        info["hour"], info["minute"] = scheduler.start_time(agents.read_plist(path))
     return info
 
 
 def _kb(cfg: config.Config) -> dict:
     kb = cfg.kb_dir
-    home = config.home_dir()
-    protected = any(kb == home / p or home / p in kb.parents for p in PROTECTED)
+    protected = config.protected_folder(kb) is not None
     try:
         exists = kb.is_dir()
     except OSError:
@@ -138,7 +136,7 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
         "schema": SCHEMA,
         "generated_at": now,
         "hearth_version": __version__,
-        "app_source": None,
+        "app_source": _app_source(),
         "kb": _kb(cfg),
         "schedule": schedule,
         "run": {
@@ -155,7 +153,21 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
         "attention": attention,
         "cards": _cards(cfg, store, now),   # listing marks expired cards: same clock as counts
         "counts": store.counts(now),
+        # Cards taken for running: ids and times only, so a stuck one can be pointed out.
+        "claimed": [{"id": c["id"], "claimed_at": c.get("claimed_at")}
+                    for c in store.list_cards("approved", now=now)],
     }
+
+
+def _app_source() -> str | None:
+    """The source hash the menu-bar app would be built from now: the app compares it with its
+    own and says when `hearth app install` would bring it up to date."""
+    from . import menubar
+
+    try:
+        return menubar.source_hash()
+    except (OSError, menubar.AppError):
+        return None
 
 
 def _cards(cfg: config.Config, store: Store, now: float | None = None) -> list[dict]:
@@ -266,6 +278,22 @@ def assess(snap: dict, job_loaded: bool | None, now: float, woke_at: float | Non
         out.append({"id": "interrupted", "level": "warn",
                     "text": f"A run was interrupted before it finished{when}.",
                     "fix": "hearth run"})
+    stuck = sorted(c["id"] for c in snap.get("claimed") or []
+                   if isinstance(c, dict) and type(c.get("id")) is int
+                   and type(c.get("claimed_at")) in (int, float)
+                   and now - c["claimed_at"] > STUCK_AFTER)
+    if len(stuck) == 1:
+        out.append({"id": "card-stuck", "level": "warn",
+                    "text": f"Card {stuck[0]} started running over 10 minutes ago and never "
+                            "finished.",
+                    "fix": "Check Reminders, Calendar or Mail for it, then "
+                           f"`hearth cards dismiss {stuck[0]}`."})
+    elif stuck:
+        out.append({"id": "card-stuck", "level": "warn",
+                    "text": f"Cards {', '.join(map(str, stuck))} started running over 10 "
+                            "minutes ago and never finished.",
+                    "fix": "Check Reminders, Calendar or Mail for them, then dismiss each with "
+                           "`hearth cards dismiss <id>`."})
     return sorted(out, key=lambda w: LEVELS.get(w.get("level"), 3))
 
 
@@ -276,13 +304,14 @@ def write(snap: dict) -> Path:
     return _locked(lambda: snap)[1]
 
 
-def publish(cfg: config.Config, store: Store) -> dict:
+def publish(cfg: config.Config, store: Store, wait: float | None = None) -> dict:
     """Take a snapshot and publish it, both while holding status.lock: of two writers, the one
-    that looked last writes last, so an older view never lands over a newer one."""
-    return _locked(lambda: snapshot(cfg, store))[0]
+    that looked last writes last, so an older view never lands over a newer one. `wait`:
+    give up (TimeoutError) if the lock isn't free within that many seconds."""
+    return _locked(lambda: snapshot(cfg, store), wait)[0]
 
 
-def _locked(make) -> tuple[dict, Path]:
+def _locked(make, wait: float | None = None) -> tuple[dict, Path]:
     """Replace status.json atomically (mode 0600, in a 0700 folder), one writer at a time."""
     folder = status_dir()
     config.ensure_private_dir(config.data_dir())
@@ -290,7 +319,18 @@ def _locked(make) -> tuple[dict, Path]:
     lock = os.open(folder / "status.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
                    config.FILE_MODE)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if wait is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("status.lock is busy") from None
+                    time.sleep(0.02)
         snap = make()
         fd, tmp = tempfile.mkstemp(prefix=".status.", suffix=".tmp", dir=folder)
         try:
@@ -308,15 +348,23 @@ def _locked(make) -> tuple[dict, Path]:
     return snap, status_path()
 
 
-def refresh(cfg: config.Config | None = None, store: Store | None = None) -> None:
-    """Best effort: publish a fresh snapshot. Never raises; a failure is one line on stderr,
-    because a run must not fail over its status display."""
-    try:
-        cfg = cfg or config.load()
-        if store is not None:
-            publish(cfg, store)
-        else:
-            with Store() as own:
-                publish(cfg, own)
-    except Exception as e:  # noqa: BLE001 - see the docstring
-        print(f"(status not updated: {type(e).__name__})", file=sys.stderr)
+def refresh(cfg: config.Config | None = None, store: Store | None = None,
+            wait: float | None = None) -> None:
+    """Best effort: publish a fresh snapshot, trying once more after a moment if that fails
+    (a busy database, say): the menu bar reads a run that vanished without a last word as
+    interrupted. Never raises an error; a failure is one line on stderr, because a run must
+    not fail over its status display. `wait`: see publish."""
+    for attempt in (1, 2):
+        try:
+            cfg = cfg or config.load()
+            if store is not None:
+                publish(cfg, store, wait)
+            else:
+                with Store() as own:
+                    publish(cfg, own, wait)
+            return
+        except Exception as e:  # noqa: BLE001 - see the docstring
+            if attempt == 2 or isinstance(e, TimeoutError):
+                print(f"(status not updated: {type(e).__name__})", file=sys.stderr)
+                return
+            time.sleep(0.2)

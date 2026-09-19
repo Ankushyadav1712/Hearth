@@ -13,21 +13,20 @@ from __future__ import annotations
 
 import getpass
 import os
-import plistlib
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config
+from . import agents, config
 
 LABEL = "ai.hearth.nightly"
-AGENTS = "Library/LaunchAgents"
+AGENTS = agents.AGENTS
 LOG_DIR = "logs"
 
 
 def plist_path(home: Path | None = None) -> Path:
-    return (home or Path.home()) / AGENTS / f"{LABEL}.plist"
+    return agents.plist_path(LABEL, home)
 
 
 def log_path() -> Path:
@@ -81,58 +80,55 @@ def power_state(runner=None) -> Power:
     return Power(False, "on battery")
 
 
-def _launchctl(args: list[str], runner=None) -> subprocess.CompletedProcess:
-    return (runner or subprocess.run)(["/bin/launchctl", *args], capture_output=True, text=True,
-                                      timeout=20)
-
-
-def domain() -> str:
-    return f"gui/{os.getuid()}"
+domain = agents.domain
 
 
 def install(cfg: config.Config, runner=None, home: Path | None = None) -> Path:
     path = plist_path(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
     log_path().parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(plistlib.dumps(build_plist(cfg)))
-    _launchctl(["bootout", f"{domain()}/{LABEL}"], runner)          # ignore "not loaded"
-    result = _launchctl(["bootstrap", domain(), str(path)], runner)
-    if result.returncode != 0:
-        legacy = _launchctl(["load", "-w", str(path)], runner)
-        if legacy.returncode != 0:
-            raise RuntimeError((result.stderr or legacy.stderr or "launchctl refused").strip())
+    agents.write_plist(path, build_plist(cfg))
+    agents.load(path, LABEL, runner)
     return path
 
 
 def uninstall(runner=None, home: Path | None = None) -> bool:
     path = plist_path(home)
-    _launchctl(["bootout", f"{domain()}/{LABEL}"], runner)
-    if path.exists():
+    agents.unload(LABEL, runner)
+    if os.path.lexists(path):                  # a link to nothing is removed too
         path.unlink()
         return True
     return False
 
 
 def installed(home: Path | None = None) -> bool:
-    return plist_path(home).exists()
+    return os.path.lexists(plist_path(home))
+
+
+def start_time(plist: dict | None) -> tuple[int | None, int | None]:
+    """The hour and minute a job plist starts at: whole numbers in range, or None (a damaged
+    or hand-edited plist, or launchd's list form)."""
+    when = (plist or {}).get("StartCalendarInterval")
+    if not isinstance(when, dict):
+        return None, None
+
+    def clock(value, top):
+        return value if type(value) is int and 0 <= value <= top else None
+    hour, minute = clock(when.get("Hour"), 23), clock(when.get("Minute"), 59)
+    return (hour, minute) if hour is not None and minute is not None else (None, None)
 
 
 def status(runner=None, home: Path | None = None) -> dict:
     path = plist_path(home)
-    if not path.exists():
+    if not os.path.lexists(path):
         return {"installed": False, "loaded": False, "path": str(path)}
-    try:
-        data = plistlib.loads(path.read_bytes())
-        when = data.get("StartCalendarInterval", {})
-    except (OSError, ValueError):
-        when = {}
-    loaded = _launchctl(["print", f"{domain()}/{LABEL}"], runner).returncode == 0
+    hour, minute = start_time(agents.read_plist(path))
+    loaded = agents.loaded(LABEL, runner)
     return {
         "installed": True,
         "loaded": loaded,
         "path": str(path),
-        "hour": when.get("Hour"),
-        "minute": when.get("Minute"),
+        "hour": hour,
+        "minute": minute,
         "log": str(log_path()),
         "user": getpass.getuser(),
     }

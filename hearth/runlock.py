@@ -80,7 +80,7 @@ def hold(origin: str, wait: float = WAIT):
         try:
             yield held
         finally:
-            os.ftruncate(fd, 0)
+            os.ftruncate(fd, 0)          # no record of a finished run is left for a reader
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
@@ -95,12 +95,25 @@ class Held:
 
     def step(self, name: str) -> None:
         self.info["step"] = name
+        data = json.dumps(self.info).encode()
         try:
-            os.ftruncate(self._fd, 0)
-            os.lseek(self._fd, 0, os.SEEK_SET)
-            os.write(self._fd, json.dumps(self.info).encode())
+            # Written over the old text, then cut to length: never empty in between.
+            os.pwrite(self._fd, data, 0)
+            os.ftruncate(self._fd, len(data))
         except OSError:
             pass                        # only the status display loses the step name
+
+
+def _alive(pid) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def holder() -> dict | None:
@@ -110,11 +123,21 @@ def holder() -> dict | None:
     except OSError:
         return None
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return _read(fd) or {}
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return None
+        # The lock is also busy for a moment while a run is taking or giving it up, or while
+        # another reader is looking: look again until it is free, or held by a run that has
+        # said who it is (a record left by a run that was killed doesn't count).
+        for attempt in range(6):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                info = _read(fd)
+                if info and _alive(info.get("pid")):
+                    return info
+                if attempt < 5:
+                    time.sleep(0.02)
+                continue
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return None
+        return {}
     finally:
         os.close(fd)
