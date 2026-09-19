@@ -246,11 +246,17 @@ function statusView(state) {
     el("table", {}, el("tbody", {}, sources)));
 }
 
+// Why the last Run now click was refused (busy, a broken config...): shown until the next run
+// starts, so the two-second refresh doesn't replace it with an older run's result.
+let runRefused = "";
+
 $("#run").onclick = async () => {
   $("#run").disabled = true;
   try {
     await api("/api/run", { method: "POST" });
+    runRefused = "";
   } catch (e) {
+    runRefused = e.message;
     $("#run-step").textContent = e.message;
     $("#run").disabled = false;
   }
@@ -259,7 +265,7 @@ $("#run").onclick = async () => {
 async function refreshState() {
   let state;
   try {
-    state = await api(Date.now() - lastInput < 60000 ? "/api/state?active=1" : "/api/state");
+    state = await api(performance.now() - lastInput < 60000 ? "/api/state?active=1" : "/api/state");
   } catch (e) {
     $("#summary").replaceChildren(el("span", { className: "msg bad", textContent: e.message }));
     return null;
@@ -269,8 +275,14 @@ async function refreshState() {
     el("span", {}, el("b", { textContent: String(state.items.keep) }), " items kept"),
     el("span", {}, el("b", { textContent: String(state.notes) }), " notes"),
     el("span", { textContent: state.cloud.enabled ? "cloud on" : "cloud off" }));
+  if (state.config_error) {
+    $("#summary").append(el("span", { className: "msg bad",
+      textContent: "config.toml has an error: nothing can run until it's fixed" }));
+  }
+  if (state.run.running) runRefused = "";
   $("#run").disabled = state.run.running;
-  $("#run-step").textContent = state.run.error || state.run.step || state.run.summary || "";
+  $("#run-step").textContent = (state.config_error ? "config.toml has an error: " + state.config_error : "")
+    || runRefused || state.run.error || state.run.step || state.run.summary || "";
   $("#run-log").textContent = state.run.lines.join("\n");
   if (activeTab === "status") $("#status").replaceChildren(statusView(state));
   return state;
@@ -283,9 +295,9 @@ function refreshTab() {
 
 // The status poll keeps Hearth's helper running only while you're using this page (a key or a
 // click in the last minute): a tab left open doesn't keep it going forever.
-let lastInput = Date.now();
+let lastInput = performance.now();     // a clock that never steps back, unlike Date.now()
 for (const kind of ["keydown", "pointerdown", "input"]) {
-  addEventListener(kind, () => { lastInput = Date.now(); }, { capture: true, passive: true });
+  addEventListener(kind, () => { lastInput = performance.now(); }, { capture: true, passive: true });
 }
 
 let wasRunning = false;

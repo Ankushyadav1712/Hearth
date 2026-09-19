@@ -2375,3 +2375,110 @@ def test_the_confirm_button_comes_alive_after_a_moment(harness, hearth_home):
     [m] = ask(harness, "menu", [{"status": doc, "live": healthy(), "interaction": {
         "flows": {str(first): "confirming", str(second): "confirming-ready"}}}], tz="UTC")
     assert m["confirm_ready"] == [second]
+
+
+# --- from the final check (F4) --------------------------------------------------------------------
+
+def test_the_page_says_when_the_config_is_broken_and_keeps_a_refusal(hearth_home):
+    config.write_default()
+    client = TestClient_live()
+    auth = {"x-hearth-token": TOKEN32}
+    assert client.get("/api/state", headers=auth).json()["config_error"] is None
+    good = config.config_path().read_text()
+    config.config_path().write_text("[llm.cloud]\nenabled = False\n")
+    assert "config.toml" in client.get("/api/state", headers=auth).json()["config_error"]
+    config.config_path().write_text(good)
+    assert client.get("/api/state", headers=auth).json()["config_error"] is None
+    page = (Path(__file__).parents[1] / "hearth" / "web" / "static" / "app.js").read_text()
+    assert "state.config_error" in page and "runRefused" in page
+    assert "Date.now() - lastInput" not in page and "performance.now() - lastInput" in page
+
+
+def test_even_errors_and_wrong_hosts_refuse_to_be_framed(hearth_home, monkeypatch):
+    from hearth import cards
+
+    monkeypatch.setattr(cards, "dismiss", lambda *a, **k: 1 / 0)
+    client = web_client(config.load(), hosts=frozenset({"127.0.0.1:51234"}))
+    auth = {"x-hearth-token": TOKEN32, "host": "127.0.0.1:51234"}
+    for got in (client.get("/api/ping", headers={**auth, "host": "evil.example"}),
+                client.post("/api/cards/1/dismiss", headers=auth)):
+        assert got.status_code in (421, 500)
+        assert got.headers["x-frame-options"] == "DENY"
+
+
+def test_a_log_that_cant_be_written_never_changes_an_outcome(hearth_home, tmp_path,
+                                                             monkeypatch):
+    import builtins
+
+    from hearth.web import app as web
+
+    monkeypatch.setattr(actions.Runner, "from_config",
+                        classmethod(lambda cls, cfg, dry_run=False: cls(kb_dir=tmp_path,
+                                                                        dry_run=dry_run)))
+    real_print = builtins.print
+
+    def dead_terminal(*a, **kw):
+        if kw.get("flush"):
+            raise OSError(5, "Input/output error")
+        return real_print(*a, **kw)
+    monkeypatch.setattr(builtins, "print", dead_terminal)
+    web._log_event("fire", 1, "done")                               # doesn't raise
+    client = web_client(config.load(), events=lambda *a: 1 / 0)    # a broken log, even
+    auth = {"x-hearth-token": TOKEN32}
+    with Store() as store:
+        card = note_card(store)
+    shown = client.get("/api/cards", headers=auth).json()[0]["confirm"]
+    assert client.post(f"/api/cards/{card}/fire?expect={shown}", headers=auth).json()["ok"]
+    assert client.post("/api/run?steps=kb", headers=auth).json()["ok"]
+
+
+def test_the_helper_keeps_working_after_its_terminal_closes(hearth_home):
+    import pty
+    import signal
+
+    import httpx
+
+    from hearth import cards
+    from hearth.web import app as web
+
+    config.write_default()
+    with Store() as store:
+        card = note_card(store)
+        shown = cards.confirm_digest(store.get_card(card), actions.Runner.from_config(
+            config.load()))
+    master, slave = pty.openpty()
+    child = subprocess.Popen([sys.executable, "-m", "hearth", "serve", "--background"],
+                             stdout=slave, stderr=slave, stdin=subprocess.DEVNULL)
+    os.close(slave)
+    try:
+        deadline = time.time() + 30
+        while not web.helper_path().exists():
+            assert child.poll() is None and time.time() < deadline
+            time.sleep(0.05)
+        info = json.loads(web.helper_path().read_text())
+        os.close(master)                               # the terminal is gone
+        child.send_signal(signal.SIGHUP)
+        time.sleep(0.3)
+        assert child.poll() is None
+        base, auth = f"http://127.0.0.1:{info['port']}", {"x-hearth-token": info["token"]}
+        with httpx.Client(trust_env=False, timeout=20) as http:
+            fired = http.post(f"{base}/api/cards/{card}/fire?expect={shown}", headers=auth)
+            assert fired.status_code == 200 and fired.json()["ok"], fired.text
+        with Store() as store:
+            assert store.get_card(card)["status"] == "done"
+        child.send_signal(signal.SIGTERM)
+        child.wait(20)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert not web.helper_path().exists()
+
+
+@needs_swift
+def test_a_confirmation_lapses_if_the_clock_goes_back(harness):
+    d = "a" * 64
+    got = flow(harness, {"op": "ask", "digest": d, "now": 1000},
+               {"op": "seen", "current": d, "now": 999.5},            # tiny jitter: fine
+               {"op": "seen", "current": d, "now": 400})              # the clock went back
+    assert [g["phase"] for g in got] == ["confirming", "confirming", "expired"]

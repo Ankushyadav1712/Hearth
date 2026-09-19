@@ -55,8 +55,8 @@ struct CardFlow: Equatable {
         guard case .confirming(let digest, let since) = phase else { return }
         if current != digest {
             phase = .changed
-        } else if now - since > CardFlow.ttl {
-            phase = .expired
+        } else if now - since > CardFlow.ttl || now < since - 1 {
+            phase = .expired              // too old, or the clock went back: ask again
         }
     }
 

@@ -144,7 +144,13 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     model_factory = model_factory or (lambda: OllamaClient(settings().local))
     state = RunState()
     lock = threading.Lock()
-    event = events or (lambda operation, card_id, result: None)
+    def event(operation: str, card_id: int | None, result: str) -> None:
+        # A log line never changes what happened: a log that can't be written is skipped.
+        try:
+            if events is not None:
+                events(operation, card_id, result)
+        except Exception:  # noqa: BLE001 - see above
+            pass
 
     app = FastAPI(title="Hearth", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.token = token
@@ -155,13 +161,11 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     async def own_host(request: Request, call_next):
         # Only the address the helper was started on (DNS rebinding gets a foreign Host).
         if hosts is not None and request.headers.get("host", "") not in hosts:
-            return JSONResponse({"ok": False, "error": "wrong host"}, status_code=421)
-        response = await call_next(request)
+            return _no_frame(JSONResponse({"ok": False, "error": "wrong host"},
+                                          status_code=421))
         # Never inside another page's frame: a page on another local port could otherwise lay
         # the signed-in dashboard under a decoy and have your click land on Run or Dismiss.
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
-        return response
+        return _no_frame(await call_next(request))
 
     def store() -> Store:
         # One connection per request; the store is thread-safe but short-lived is simpler.
@@ -205,7 +209,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
 
     @app.get("/api/state")
     def api_state(_=api, s: Store = Depends(store)):
-        cfg = settings()
+        cfg = settings()                      # the last good one, for display
         counts = s.verdict_counts()
         notes = [n for n in s.kb_notes()]
         return {
@@ -224,6 +228,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             "run": {"running": state.running, "step": state.step, "lines": state.lines[-40:],
                     "error": state.error, "finished_at": state.finished_at,
                     "summary": state.summary},
+            "config_error": settings.error,       # config.toml doesn't parse: nothing can run
         }
 
     @app.get("/api/cards")
@@ -426,11 +431,11 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             state.error = f"{type(e).__name__}: {e}"
             state.note(state.error)
         finally:
+            activity.touch()                  # the result is news: give the page time to show it
             state.summary = " ".join(summary)
             state.running = False
             state.step = ""
             state.finished_at = time.time()
-            activity.touch()                  # the result is news: give the page time to show it
             lock.release()
             event("run", None, "finished")
 
@@ -438,8 +443,8 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     async def failed(request: Request, exc: Exception):
         # Anything else that goes wrong: its type, never its text (which may hold card content).
         event("error", None, type(exc).__name__)
-        return JSONResponse({"ok": False, "error": f"it failed ({type(exc).__name__})"},
-                            status_code=500)
+        return _no_frame(JSONResponse({"ok": False, "error": f"it failed ({type(exc).__name__})"},
+                                      status_code=500))
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
@@ -461,6 +466,12 @@ def serve(cfg: config.Config | None = None, host: str = "127.0.0.1", port: int =
         subprocess.run(["/usr/bin/open", url], check=False)
     uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
     return url
+
+
+def _no_frame(response):
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    return response
 
 
 def _config_error(e: Exception) -> str:
@@ -506,7 +517,21 @@ def _log_event(operation: str, card_id: int | None, result: str) -> None:
     """One line in dashboard.log (launchd sends stdout there): what, which card, the outcome.
     Never card text."""
     card = f" card={card_id}" if card_id is not None else ""
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {operation}{card} {result}", flush=True)
+    try:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {operation}{card} {result}", flush=True)
+    except (OSError, ValueError):
+        pass                                   # the log went away (a closed terminal)
+
+
+def _detach(signum, frame) -> None:
+    """The terminal went away: send what would have gone to it nowhere, and carry on."""
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        os.close(null)
+    except OSError:
+        pass
 
 
 def serve_background(cfg: config.Config | None = None, idle_minutes: float = 10.0) -> None:
@@ -552,8 +577,9 @@ def serve_background(cfg: config.Config | None = None, idle_minutes: float = 10.
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, stopped)       # before dashboard.json exists: no gap
             # launchd never sends SIGHUP; a closed terminal would, and uvicorn doesn't wait for
-            # a card being run on that one. The helper stops by itself when idle.
-            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            # a card being run on that one. So keep going, writing from now on to nowhere
+            # (the terminal is gone), and stop by itself when idle.
+            signal.signal(signal.SIGHUP, _detach)
         try:
             _write_helper({"schema": HELPER_SCHEMA, "pid": pid, "port": port, "token": token,
                            "started_at": time.time(), "version": __version__})
