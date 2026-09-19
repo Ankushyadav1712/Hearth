@@ -194,6 +194,10 @@ case "next":
                                   after: now) else { return NSNull() }
         return ["ts": ts, "day": clock.day(ts, now: now), "time": clock.time(ts)] as [String: Any]
     })
+case "protected":
+    emit(JSON(readInput()).array.map { item -> Any in
+        MenuState.insideProtected(item["path"].string ?? "", home: item["home"].string ?? "")
+    })
 case "alive":
     let since = arguments.count > 3 ? Double(arguments[3]) : nil
     emit(Liveness.processRuns(pid: Int(arguments.count > 2 ? arguments[2] : "") ?? 0,

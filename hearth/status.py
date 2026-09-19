@@ -33,7 +33,6 @@ WAKE_GRACE = 180               # launchd runs a missed 03:00 job at wake: give i
 STUCK_AFTER = 600              # a card claimed this long ago never finished (cards.STUCK_AFTER)
 SUCCESS = ("ok", "partial")
 MAX_CARDS = 20
-PROTECTED = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
 LEVELS = {"error": 0, "warn": 1, "info": 2}
 
 
@@ -84,10 +83,7 @@ def _schedule(cfg: config.Config) -> dict:
 
 def _kb(cfg: config.Config) -> dict:
     kb = cfg.kb_dir
-    home = config.home_dir()
-    # By the path as written and by where it really is (a link into Desktop is in Desktop).
-    places = {kb, Path(os.path.realpath(kb))}
-    protected = any(k == home / p or home / p in k.parents for k in places for p in PROTECTED)
+    protected = config.protected_folder(kb) is not None
     try:
         exists = kb.is_dir()
     except OSError:

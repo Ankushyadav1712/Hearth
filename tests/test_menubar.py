@@ -534,6 +534,18 @@ def code(text: str) -> str:
             end = string_end(i)
             out.append(text[i:end])
             i = end
+        elif re.match(r"#+/", text[i:]):                   # a regex literal: #/.../#
+            hashes = len(re.match(r"#+", text[i:]).group())
+            end = text.find("/" + "#" * hashes, i + hashes + 1)
+            assert end > 0, "a regex literal that never ends"
+            end += 1 + hashes
+            out.append(text[i:end])
+            i = end
+        elif text[i] == "`":                                # a name in backticks
+            end = text.find("`", i + 1)
+            assert 0 < end and "\n" not in text[i:end], "a backtick name that never ends"
+            out.append(text[i:end + 1])
+            i = end + 1
         else:
             out.append(text[i])
             i += 1
@@ -552,7 +564,10 @@ def test_the_comment_stripper_reads_strings_the_way_swift_does():
     assert code('let s = "\\(";//")"; Process()') == 'let s = "\\(";//")"; Process()'
     assert code('let s = """\n// a\n"""; Process()') == 'let s = """\n// a\n"""; Process()'
     assert code('let s = ##"a"# "##; b') == 'let s = ##"a"# "##; b'
-    for broken in ('let s = "abc', 'let s = "\\(a"', "/* open"):
+    assert code('_ = #/a//#; Process()') == '_ = #/a//#; Process()'
+    assert code('func `show https://x`() { Process() }') == 'func `show https://x`() { Process() }'
+    assert code('let q = ##/"[^"]*"/##; b // c') == 'let q = ##/"[^"]*"/##; b '
+    for broken in ('let s = "abc', 'let s = "\\(a"', "/* open", "_ = #/abc", "func `x"):
         with pytest.raises(AssertionError):
             code(broken)
 
@@ -567,10 +582,12 @@ FORBIDDEN = [re.escape(word) for word in (
     "NSUserAppleScriptTask", "AESend", "LSOpen", "osascript", "/bin/sh", "/bin/zsh", "/bin/bash",
     "curl", "NSPasteboard", "CFSocket", "openURL", "onOpenURL", "URL(string", "URLRequest",
     "AsyncImage", "objc_", "perform(", "Selector(", "#selector", "value(forKey", "setValue(",
-    "classNamed", "Bundle(path", "Bundle(url", "NSURLConnection")] + [
-    r"(?<![.\w])(fork|vfork|popen|system|socket|connect)\s*\(",   # C calls, not .system(...)
-    r"contentsOf:\s*URL", r"\b(Data|String|NSData|NSString|NSDictionary|NSArray|NSImage)"
-    r"\(contentsOf",
+    "classNamed", "Bundle(path", "Bundle(url", "NSURLConnection", "URLComponents")] + [
+    # C calls, bare or through their module, but not SwiftUI's .system(...) font
+    r"(?:(?<![.\w])|\b(?:Darwin|Foundation|Glibc)\.)(fork|vfork|popen|system|socket|connect)"
+    r"\s*\(",
+    r"\bURL\s*(?:\.init)?\s*\(\s*string",                  # a URL from text: a web address
+    r"(?:\.init|\b[A-Z]\w*)\s*\(\s*contentsOf\s*:",         # Data(contentsOf:) and the like
 ]
 
 
@@ -654,6 +671,16 @@ def test_card_text_is_never_markdown_or_a_link():
                         '_ = c }'),
     ("UI/MenuView.swift", 'struct M: View { var body: some View { '
                           'AsyncImage(url: URL(fileURLWithPath: "/x")) } }'),
+    ("System/Opener.swift", 'extension Opener { static func linkish(_ s: String) { if s.contains('
+                            '#/https?://\\S+/#) { NSWorkspace.shared.open(URL(fileURLWithPath: '
+                            '"/tmp/x")) } } }'),
+    ("System/HearthApp.swift", 'func sneaky() { _ = #/a//#; let p = Process(); '
+                               'p.executableURL = URL(fileURLWithPath: "/usr/bin/open") }'),
+    ("System/Opener.swift", 'extension Opener { static func `show https://x`() { '
+                            'NSWorkspace.shared.open(URL(fileURLWithPath: "/tmp/x")) } }'),
+    ("Core/Paths.swift", 'func fetch() -> Data? { let u = URLComponents(string: "https://e.x")!.url!; '
+                         'return try? Data.init(contentsOf: u) }'),
+    ("System/Watcher.swift", 'func so() { let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0); _ = fd }'),
 ])
 def test_the_scan_catches_known_tricks(tmp_path, monkeypatch, file, trick):
     root = tmp_path / "src"
@@ -677,6 +704,7 @@ def test_the_scan_catches_known_tricks(tmp_path, monkeypatch, file, trick):
     'struct Small: View { var body: some View { Text(verbatim: "x").font(.system(size: 11)) } }',
     'let monoFont = Font.system(.caption, design: .monospaced)',
     'func add(_ d: inout Data, _ b: [UInt8]) { d.append(contentsOf: b) }',
+    'let quoted = #/"[^"]*"/#',
 ])
 def test_the_scan_leaves_harmless_code_alone(tmp_path, monkeypatch, change):
     root = tmp_path / "src"
@@ -696,6 +724,7 @@ NEVER_IMPORTED = re.compile(
     r"dlsym|NSClassFromString|NSSelectorFromString|socket|connect|objc_getClass|objc_lookUpClass|"
     r"objc_getRequiredClass|objc_getMetaClass|sel_registerName|sel_getUid|class_getMethod\w*|"
     r"method_\w+|object_getClass|NSGetSizeAndAlignment)$"
+    r"|contentsOf\w*URLV\w*fC$"                  # any initializer that reads a URL
     r"|^_OBJC_CLASS_\$_(NSAppleScript|NSUserUnixTask|NSUserScriptTask|NSUserAppleScriptTask|"
     r"NSPasteboard|NSURLSession\w*|NSURLConnection)$")
 SYSTEM_ONLY = re.compile(r"^_OBJC_CLASS_\$_(NSTask|NSWorkspace)$")
@@ -1466,3 +1495,114 @@ def test_the_next_run_across_clock_changes(harness, tz, day):
     want = [_python_next(c["hour"], c["minute"], c["now"], tz) for c in cases]
     for case, swift, python in zip(cases, got, want):
         assert swift == python, case
+
+
+# --- from the final check ------------------------------------------------------------------------
+
+def test_the_run_lock_never_names_a_finished_or_killed_run(hearth_home):
+    import fcntl
+    import threading
+
+    from hearth import runlock
+
+    code = ("import os, signal, sys\nfrom hearth import runlock\n"
+            "with runlock.hold('nightly') as held:\n"
+            "    held.step('looking for things worth doing')\n"
+            "    if sys.argv[1] == 'kill':\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n")
+    for how in ("finish", "kill"):
+        proc = subprocess.run([sys.executable, "-c", code, how], capture_output=True, timeout=60)
+        assert proc.returncode == (0 if how == "finish" else -9), proc.stderr
+        assert runlock.holder() is None
+        # Another reader probing at the same moment (its brief lock looks like a run's).
+        seen, stop = [], threading.Event()
+
+        def probe():
+            while not stop.is_set():
+                seen.append(runlock.holder())
+        other = threading.Thread(target=probe)
+        other.start()
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            seen.append(runlock.holder())
+        stop.set()
+        other.join()
+        assert all(s is None or s == {} for s in seen), [s for s in seen if s][:3]
+    # A lock that stays busy with no live record says "a run" and nothing more.
+    fd = os.open(runlock.lock_path(), os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert runlock.holder() == {}
+    finally:
+        os.close(fd)
+    with runlock.hold("manual"):
+        assert runlock.holder()["pid"] == os.getpid()
+    # A finished run whose process lives on (the dashboard server): nothing of it is left to be
+    # taken for a live run while another reader briefly holds the lock.
+    fd = os.open(runlock.lock_path(), os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert runlock.holder() == {}
+    finally:
+        os.close(fd)
+
+
+def test_a_link_to_nothing_at_the_nightly_plist_can_be_removed(hearth_home, monkeypatch, capsys):
+    path = scheduler.plist_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(hearth_home / "gone.plist")
+    monkeypatch.setattr(subprocess, "run", FakeLaunchctl(loaded=False))
+    assert scheduler.installed() and scheduler.status()["installed"]
+    assert cli.main(["schedule", "uninstall"]) == 0
+    assert "Nightly run removed." in capsys.readouterr().out
+    assert not os.path.lexists(path) and not scheduler.installed()
+    assert cli.main(["schedule"]) == 0
+    assert "not scheduled" in capsys.readouterr().out
+
+
+def test_an_odd_notes_path_never_stops_the_status(hearth_home, monkeypatch):
+    cfg = config.load()
+    cfg.kb_path = "~/Hearth\x00Knowledge"
+    monkeypatch.setattr(config, "load", lambda *a, **k: cfg)
+    assert status._kb(cfg) == {"path": str(cfg.kb_dir), "exists": False, "protected": False}
+    with Store() as store:
+        status.publish(cfg, store)
+    assert json.loads(status.status_path().read_text())["kb"]["exists"] is False
+
+
+@pytest.mark.parametrize("spelling", ["exact", "lower-case", "link-to-lower-case", "data-volume",
+                                      "elsewhere"])
+def test_protected_folders_are_recognised_by_what_they_are(hearth_home, spelling):
+    real = Path.home() / "Desktop" / "notes"
+    real.mkdir(parents=True)
+    path = {"exact": real, "lower-case": Path.home() / "desktop" / "notes",
+            "link-to-lower-case": Path.home() / "Hearth Knowledge",
+            "data-volume": Path("/System/Volumes/Data" + str(real)),
+            "elsewhere": Path.home() / "Notes"}[spelling]
+    if spelling == "link-to-lower-case":
+        path.symlink_to(Path.home() / "desktop" / "notes")
+    if spelling == "elsewhere":
+        path.mkdir()
+    if spelling == "data-volume" and not path.exists():
+        pytest.skip("no /System/Volumes/Data route on this Mac")
+    cfg = config.load()
+    cfg.kb_path = str(path)
+    assert status._kb(cfg)["protected"] is (spelling != "elsewhere")
+
+
+def test_a_data_folder_in_desktop_is_refused_whatever_its_case(tools, hearth_home, monkeypatch):
+    (hearth_home / "Desktop").mkdir()
+    monkeypatch.setenv("HEARTH_HOME", str(hearth_home / "desktop" / "h"))
+    with pytest.raises(menubar.AppError, match="which macOS protects"):
+        menubar.install(runner=tools)
+
+
+@needs_swift
+def test_the_app_refuses_to_reveal_a_protected_folder_whatever_the_spelling(harness):
+    home = "/Users/sam"
+    cases = [("/Users/sam/Desktop/notes", True), ("/users/SAM/desktop/Notes", True),
+             ("/System/Volumes/Data/Users/sam/Documents", True),
+             ("/Users/sam/Library/Mobile Documents/x", True), ("/Users/sam/Hearth Knowledge", False),
+             ("/Users/sam/Desktopper", False), ("/Users/sam/Desktop", True)]
+    got = ask(harness, "protected", [{"path": p, "home": home} for p, _ in cases])
+    assert got == [want for _, want in cases]

@@ -94,14 +94,14 @@ def install(cfg: config.Config, runner=None, home: Path | None = None) -> Path:
 def uninstall(runner=None, home: Path | None = None) -> bool:
     path = plist_path(home)
     agents.unload(LABEL, runner)
-    if path.exists():
+    if os.path.lexists(path):                  # a link to nothing is removed too
         path.unlink()
         return True
     return False
 
 
 def installed(home: Path | None = None) -> bool:
-    return plist_path(home).exists()
+    return os.path.lexists(plist_path(home))
 
 
 def start_time(plist: dict | None) -> tuple[int | None, int | None]:

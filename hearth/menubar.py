@@ -44,7 +44,6 @@ CODESIGN = "/usr/bin/codesign"
 PLUTIL = "/usr/bin/plutil"
 COMPILE_TIMEOUT = 600.0
 TOOL_TIMEOUT = 60.0
-PROTECTED = ("Desktop", "Documents", "Downloads", "Library/Mobile Documents")
 NO_TOOLS = ("no Swift compiler: install Apple's Command Line Tools with "
             "`xcode-select --install`")
 LEFTOVER = re.compile(r"\.(build-[0-9a-f]{12}|Hearth\.app\.old-\d+)")
@@ -209,13 +208,7 @@ def _short_error(stderr: str) -> str:
 def protected_data_dir() -> Path | None:
     """The protected folder (Desktop, Documents, Downloads, iCloud Drive) Hearth's data folder
     is in, if it is: the app would then need a permission to read its status."""
-    data = Path(os.path.realpath(config.data_dir()))
-    home = Path(os.path.realpath(Path.home()))
-    for name in PROTECTED:
-        folder = home / name
-        if data == folder or folder in data.parents:
-            return folder
-    return None
+    return config.protected_folder(config.data_dir(), Path.home())
 
 
 def check_can_build(runner=None) -> None:

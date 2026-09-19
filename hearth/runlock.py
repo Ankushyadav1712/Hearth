@@ -80,8 +80,7 @@ def hold(origin: str, wait: float = WAIT):
         try:
             yield held
         finally:
-            # Unlocked without emptying the file first: a look while it was empty but still
-            # locked would read "a run, no details". What's left is only read under the lock.
+            os.ftruncate(fd, 0)          # no record of a finished run is left for a reader
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
@@ -105,6 +104,18 @@ class Held:
             pass                        # only the status display loses the step name
 
 
+def _alive(pid) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def holder() -> dict | None:
     """Who holds the lock right now, or None when no run is going."""
     try:
@@ -112,16 +123,21 @@ def holder() -> dict | None:
     except OSError:
         return None
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            for _ in range(3):              # a holder that has only just taken the lock
+        # The lock is also busy for a moment while a run is taking or giving it up, or while
+        # another reader is looking: look again until it is free, or held by a run that has
+        # said who it is (a record left by a run that was killed doesn't count).
+        for attempt in range(6):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
                 info = _read(fd)
-                if info:
+                if info and _alive(info.get("pid")):
                     return info
-                time.sleep(0.02)
-            return {}
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return None
+                if attempt < 5:
+                    time.sleep(0.02)
+                continue
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return None
+        return {}
     finally:
         os.close(fd)

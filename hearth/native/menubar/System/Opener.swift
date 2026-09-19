@@ -14,7 +14,8 @@ enum Opener {
         let values = try? URL(fileURLWithPath: path, isDirectory: true)
             .resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
         guard MenuState.plainFolder(path), values?.isDirectory == true,
-              values?.isPackage == false else { return }
+              values?.isPackage == false,
+              !MenuState.insideProtected(path, home: Paths().home.path) else { return }
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 

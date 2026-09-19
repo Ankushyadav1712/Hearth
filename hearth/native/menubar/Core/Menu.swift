@@ -156,6 +156,21 @@ struct MenuState: Equatable {
         return ext.isEmpty || !packageExtensions.contains(ext)
     }
 
+    /// Is this (resolved) path in a folder macOS protects, whatever its letter case or route?
+    /// Hearth says so in status.json; this is the app's own second look before revealing.
+    static func insideProtected(_ path: String, home: String) -> Bool {
+        func plain(_ p: String) -> String {
+            var p = p.lowercased()
+            if p.hasPrefix("/system/volumes/data/") { p.removeFirst("/system/volumes/data".count) }
+            return p.hasSuffix("/") ? String(p.dropLast()) : p
+        }
+        let target = plain(path)
+        return ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].contains { name in
+            let folder = plain(home + "/" + name)
+            return target == folder || target.hasPrefix(folder + "/")
+        }
+    }
+
     static let packageExtensions: Set<String> = [
         "app", "command", "tool", "terminal", "workflow", "action", "scpt", "scptd",
         "applescript", "pkg", "mpkg", "bundle", "plugin", "prefpane", "webloc", "inetloc",
