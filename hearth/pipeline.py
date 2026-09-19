@@ -51,6 +51,7 @@ def ingest(
     progress: Progress | None = None,
     source_map: dict[str, sources.Source] | None = None,
     run_id: int | None = None,
+    on_result: Callable[[IngestResult], None] | None = None,
 ) -> IngestResult:
     """Read new data and triage it. With `run_id`, the counts go to that run (full_run records
     and finishes it); without, this is a run of its own (`hearth ingest`)."""
@@ -154,6 +155,8 @@ def ingest(
         raise
     finally:
         result = IngestResult(counters, errors, stopped, model_down, sources_ok, notes)
+        if on_result is not None:
+            on_result(result)               # also when interrupted: what was done so far
         if own_run:
             # Keep the reasons with the run, so "errors: 1" is never a mystery afterwards.
             store.finish_run(run_id, result.status, record(result))
@@ -211,6 +214,7 @@ def full_run(cfg: config.Config, store: Store, model: triage.JsonModel, *, origi
              steps=FULL_STEPS, precheck: Callable[[], str | None] | None = None,
              step: Callable[[str], None] | None = None, ingest_progress: Progress | None = None,
              kb_progress: Callable[[str], None] | None = None,
+             on_line: Callable[[str], None] | None = None,
              wait: float = runlock.WAIT) -> RunOutcome:
     """One pass: read and triage, update the knowledge base, look for cards.
 
@@ -221,16 +225,21 @@ def full_run(cfg: config.Config, store: Store, model: triage.JsonModel, *, origi
     try:
         with runlock.hold(origin, wait=wait) as held:
             return _full_run(cfg, store, model, origin, tuple(steps), precheck,
-                             step or (lambda name: None), ingest_progress, kb_progress, held)
+                             step or (lambda name: None), ingest_progress, kb_progress,
+                             on_line or (lambda line: None), held)
     except runlock.RunBusy as busy:
         reason = str(busy)
         run_id = store.record_run(origin, "skipped", {"reason": reason})
-        status.refresh(cfg, store)
+        if on_line:
+            on_line(f"skipped: {reason}")
         return RunOutcome("skipped", [f"skipped: {reason}"], run_id, error=reason)
+    finally:
+        # Published once the lock is released, so it doesn't show this run as still going.
+        status.refresh(cfg, store)
 
 
 def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress, kb_progress,
-              held) -> RunOutcome:
+              on_line, held) -> RunOutcome:
     from . import cards, kb
     from .llm import CloudError, EgressRefused
 
@@ -243,6 +252,12 @@ def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress,
     run_id = store.start_run(origin=origin, pid=os.getpid())
     out = RunOutcome("ok", [], run_id)
     kept: dict = {}
+    partial: dict = {}
+
+    def say(line: str) -> None:
+        out.lines.append(line)
+        on_line(line)
+
     status.refresh(cfg, store)
     try:
         if precheck is not None:
@@ -250,19 +265,21 @@ def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress,
             if why:
                 out.status, out.error, out.failed_step = "model-down", why, True
                 kept["problems"] = {"model": why}
-                out.lines.append(f"stopped: the local model is unavailable ({why})")
+                say(f"stopped: the local model is unavailable ({why})")
                 return out
         result = None
         if "ingest" in steps:
             at("reading and triaging")
-            result = ingest(cfg, store, model, progress=ingest_progress, run_id=run_id)
+            result = ingest(cfg, store, model, progress=ingest_progress, run_id=run_id,
+                            on_result=lambda r: partial.update(result=r))
             out.ingest = result
             out.status = result.status
             kept = record(result)
-            out.lines += summarize(result, cfg)
+            for line in summarize(result, cfg):
+                say(line)
             if result.model_down:
                 out.error, out.failed_step = "the local model is unavailable", True
-                out.lines.append("stopped: the local model is unavailable")
+                say("stopped: the local model is unavailable")
                 return out
         for name, run_step in (("kb", "updating the knowledge base"),
                                ("cards", "looking for things worth doing")):
@@ -270,20 +287,19 @@ def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress,
                 continue
             if name == "cards" and result is not None and not result.counters["processed"]:
                 out.nothing_new = True
-                out.lines.append("cards: skipped (nothing new to look at)")
+                say("cards: skipped (nothing new to look at)")
                 continue
             at(run_step)
             try:
                 if name == "kb":
                     built = kb.build(cfg, store, model, progress=kb_progress)
                     out.notes_written = len(built.written)
-                    out.lines.append(f"knowledge base: {len(built.written)} note(s) written")
+                    say(f"knowledge base: {len(built.written)} note(s) written")
                 else:
                     made = cards.make(cfg, store, model)
                     out.dropped = list(made.dropped)
                     out.cards_new = len(made.created)
-                    out.lines.append(f"cards: {len(made.created)} new, {made.duplicates} "
-                                     "already suggested")
+                    say(f"cards: {len(made.created)} new, {made.duplicates} already suggested")
             except LocalLLMError as e:
                 out.status, out.error, out.failed_step = "model-down", str(e), True
                 kept.setdefault("problems", {})[name] = "the local model is unavailable"
@@ -294,22 +310,27 @@ def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress,
                 out.status, out.error, out.failed_step = "failed", str(e), True
                 kept.setdefault("problems", {})[name] = "the cloud model failed"
             if out.failed_step:
-                out.lines.append(f"stopped: {kept['problems'][name]}")
+                say(f"stopped: {kept['problems'][name]}")
                 return out
         return out
     except KeyboardInterrupt:
         out.status = "stopped"
-        out.lines.append("stopped by you")
+        say("stopped by you")
         raise
-    except Exception:
+    except Exception as e:
         out.status = "failed"
-        out.lines.append("stopped: an unexpected error (see the log)")
+        kept.setdefault("problems", {})["run"] = f"an unexpected error ({type(e).__name__})"
+        say("stopped: an unexpected error (see the log)")
         raise
     finally:
+        if out.ingest is None and "result" in partial:
+            # Stopped mid-ingest: keep what it had read and the problems it had met.
+            base = record(partial["result"])
+            problems = {**base.get("problems", {}), **kept.get("problems", {})}
+            kept = {**base, **kept, "problems": problems}
         kept.setdefault("problems", {})
         store.finish_run(run_id, out.status, {**kept, "errors": len(kept["problems"]),
                                               "summary": out.lines})
-        status.refresh(cfg, store)
 
 
 SOURCE_LABELS = {"files": "files", "notes": "Apple Notes", "imessage": "iMessage",

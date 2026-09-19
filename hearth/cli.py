@@ -151,7 +151,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
           "minutes while the model loads.\n")
     with Store() as store:
         try:
-            with runlock.hold("manual"):
+            with runlock.hold("ingest") as held:
+                held.step("reading and triaging")
+                store.mark_interrupted()
                 result = pipeline.ingest(cfg, store, model, only=args.source or None,
                                          limit=args.limit, progress=progress)
         except runlock.RunBusy as busy:
@@ -454,14 +456,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     say(f"{started}  starting ({cfg.local.model})")
     steps = [name for name, skip in (("ingest", args.skip_ingest), ("kb", args.skip_kb),
                                      ("cards", args.skip_cards)) if not skip]
+    def line(text: str) -> None:
+        # As each step finishes (the log shows how far a run got, even if it's cut short).
+        if text.startswith("stopped:"):
+            print(f"  {text}", file=sys.stderr, flush=True)
+        else:
+            say(f"  {text}")
+            sys.stdout.flush()
+
     with Store() as store:
         outcome = pipeline.full_run(cfg, store, model, origin=origin, steps=steps,
-                                    precheck=getattr(model, "problem", None))
-        for line in outcome.lines:
-            if line.startswith("stopped:"):
-                print(f"  {line}", file=sys.stderr)
-            else:
-                say(f"  {line}")
+                                    precheck=getattr(model, "problem", None), on_line=line)
+        if outcome.error and not any(outcome.error in ln for ln in outcome.lines):
+            print(f"  ({outcome.error})", file=sys.stderr)      # the cause, e.g. an HTTP 401
         for reason in outcome.dropped:
             say(f"    dropped: {reason}")
         if outcome.ingest is not None:

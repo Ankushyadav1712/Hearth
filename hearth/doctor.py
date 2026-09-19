@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -205,7 +206,6 @@ def check_nightly(cfg: config.Config, store=None, live: dict | None = None,
     import time
 
     from . import scheduler, status
-    from .store import Store
 
     live = live if live is not None else scheduler.status()
     if not live["installed"]:
@@ -221,8 +221,11 @@ def check_nightly(cfg: config.Config, store=None, live: dict | None = None,
     if store is not None:
         success, nightly = last(store)
     else:
-        with Store() as own:
-            success, nightly = last(own)
+        try:
+            success, nightly = _read_runs()
+        except (sqlite3.Error, OSError) as e:
+            return Check("Nightly run", FAIL, f"state.db can't be read ({type(e).__name__})",
+                         "Run `hearth status` for details.")
     when = (success or {}).get("finished_at")
     if when is None or now - when > status.OVERDUE:
         why = status._run_view(nightly) or {}
@@ -233,6 +236,31 @@ def check_nightly(cfg: config.Config, store=None, live: dict | None = None,
                                                     if reason else ""),
                      "See `hearth status`; `hearth run` runs one now.")
     return Check("Nightly run", OK, f"loaded; last successful run {status._ago(now - when)} ago")
+
+
+def _read_runs() -> tuple[dict | None, dict | None]:
+    """The last successful run and the last nightly attempt, read without opening the Store:
+    doctor never upgrades or writes the database, and a newer, locked or damaged one is
+    reported, not raised."""
+    from . import status
+
+    path = config.db_path()
+    if not path.exists():
+        return None, None
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+    try:
+        conn.row_factory = sqlite3.Row
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+        order = " ORDER BY COALESCE(finished_at, started_at) DESC, id DESC LIMIT 1"
+        ok = ",".join(f"'{s}'" for s in status.SUCCESS)
+        success = conn.execute(f"SELECT * FROM runs WHERE finished_at IS NOT NULL AND "
+                               f"status IN ({ok})" + order).fetchone()
+        nightly = (conn.execute("SELECT * FROM runs WHERE finished_at IS NOT NULL AND "
+                                "origin='nightly'" + order).fetchone()
+                   if "origin" in cols else None)
+        return (dict(success) if success else None), (dict(nightly) if nightly else None)
+    finally:
+        conn.close()
 
 
 def check_kb_dir(cfg: config.Config) -> Check:

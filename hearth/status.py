@@ -99,6 +99,10 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
     nightly = store.last_run(origin="nightly")
     success = store.last_run(statuses=SUCCESS)
     before_f1 = store.last_run(origin="")
+    # What the last runs that actually ran found: a skipped night checks nothing, so it must
+    # not hide a model that's down or a source the nightly job couldn't read.
+    last_real = store.last_run(exclude=("skipped",))
+    nightly_real = store.last_run(origin="nightly", exclude=("skipped",))
     # The nightly job's clock starts from its last attempt, or (just after upgrading, or after
     # installing the job) from the newest run recorded before runs had an origin, or the plist.
     bases = [x for x in ((nightly or {}).get("started_at"),
@@ -110,13 +114,14 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
 
     attention = []
     last_view = _run_view(last)
-    if last_view and last_view["status"] == "model-down":
+    real_view = _run_view(last_real)
+    if real_view and real_view["status"] == "model-down":
         attention.append({"id": "model-down", "level": "error",
                           "text": "The last run stopped: the local model was unavailable.",
                           "fix": "Start Ollama (`brew services start ollama`), then run again."})
     # Problems a run under launchd had (the nightly job): a terminal run's belong to that
     # terminal, which has permissions of its own.
-    for name, reason in (_run_view(nightly) or {}).get("problems", {}).items():
+    for name, reason in (_run_view(nightly_real) or {}).get("problems", {}).items():
         if name in config.SOURCE_NAMES:
             attention.append({"id": f"source:{name}", "level": "warn",
                               "text": f"{name}: {reason}", "fix": ""})
@@ -137,6 +142,7 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
             "last_nightly": _run_view(nightly),
             "nightly_base_at": max(bases) if bases else None,
             "interrupted": len(stale),
+            "interrupted_at": max((r["started_at"] for r in stale), default=None),
         },
         "attention": attention,
         "counts": store.counts(),
@@ -197,15 +203,23 @@ def assess(snap: dict, job_loaded: bool | None, now: float, woke_at: float | Non
             out.append({"id": "nightly-missing", "level": "warn",
                         "text": "The nightly job hasn't started in over 2 days.",
                         "fix": f"Look at {scheduler.log_path()}, then `hearth run`."})
-        finished = (run.get("last_nightly") or {}).get("finished_at") or run.get(
-            "nightly_base_at")
+        # Only against a nightly attempt recorded by this version: before it, runs were
+        # recorded before the knowledge-base and cards steps, and skips weren't recorded.
+        finished = (run.get("last_nightly") or {}).get("finished_at")
         if log_mtime is not None and finished is not None and log_mtime > finished + CRASH_GRACE:
             out.append({"id": "nightly-crashed", "level": "warn",
                         "text": "The nightly job started but stopped before recording a run.",
                         "fix": f"Look at {scheduler.log_path()}."})
     if run.get("interrupted"):
+        at = run.get("interrupted_at")
+        when = ""
+        if isinstance(at, (int, float)):
+            try:
+                when = " (started " + time.strftime("%a %d %b %H:%M", time.localtime(at)) + ")"
+            except (OverflowError, OSError, ValueError):
+                when = ""
         out.append({"id": "interrupted", "level": "warn",
-                    "text": "The last run was interrupted before it finished.",
+                    "text": f"A run was interrupted before it finished{when}.",
                     "fix": "hearth run"})
     return sorted(out, key=lambda w: LEVELS.get(w.get("level"), 3))
 
@@ -213,6 +227,17 @@ def assess(snap: dict, job_loaded: bool | None, now: float, woke_at: float | Non
 # --- publishing ----------------------------------------------------------------------------
 
 def write(snap: dict) -> Path:
+    """Replace status.json with `snap` (see publish, which is what Hearth itself uses)."""
+    return _locked(lambda: snap)[1]
+
+
+def publish(cfg: config.Config, store: Store) -> dict:
+    """Take a snapshot and publish it, both while holding status.lock: of two writers, the one
+    that looked last writes last, so an older view never lands over a newer one."""
+    return _locked(lambda: snapshot(cfg, store))[0]
+
+
+def _locked(make) -> tuple[dict, Path]:
     """Replace status.json atomically (mode 0600, in a 0700 folder), one writer at a time."""
     folder = status_dir()
     config.ensure_private_dir(config.data_dir())
@@ -221,6 +246,7 @@ def write(snap: dict) -> Path:
                    config.FILE_MODE)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        snap = make()
         fd, tmp = tempfile.mkstemp(prefix=".status.", suffix=".tmp", dir=folder)
         try:
             with os.fdopen(fd, "w") as f:
@@ -234,7 +260,7 @@ def write(snap: dict) -> Path:
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         os.close(lock)
-    return status_path()
+    return snap, status_path()
 
 
 def refresh(cfg: config.Config | None = None, store: Store | None = None) -> None:
@@ -243,9 +269,9 @@ def refresh(cfg: config.Config | None = None, store: Store | None = None) -> Non
     try:
         cfg = cfg or config.load()
         if store is not None:
-            write(snapshot(cfg, store))
+            publish(cfg, store)
         else:
             with Store() as own:
-                write(snapshot(cfg, own))
+                publish(cfg, own)
     except Exception as e:  # noqa: BLE001 - see the docstring
         print(f"(status not updated: {type(e).__name__})", file=sys.stderr)

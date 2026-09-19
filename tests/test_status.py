@@ -202,7 +202,7 @@ def test_the_snapshot_has_the_published_shape(store, cfg):
     assert set(snap) == {"schema", "generated_at", "hearth_version", "app_source", "kb",
                          "schedule", "run", "attention", "counts", "cards"}
     assert set(snap["run"]) == {"active", "last", "last_success_at", "last_nightly",
-                                "nightly_base_at", "interrupted"}
+                                "nightly_base_at", "interrupted", "interrupted_at"}
     assert snap["run"]["last"]["origin"] == "manual" and snap["counts"]["kept"] == 1
     assert snap["kb"] == {"path": str(cfg.kb_dir), "exists": False, "protected": False}
 
@@ -332,3 +332,188 @@ def test_doctor_nightly_check(store, cfg, live, run_ago, level, words):
         store.conn.execute("UPDATE runs SET finished_at=?", (now - run_ago,))
     check = doctor.check_nightly(cfg, store, live=live, now=now)
     assert check.status == level and words in check.detail
+
+
+# --- from the review -----------------------------------------------------------------------
+
+def published():
+    return json.loads(status.status_path().read_text())
+
+
+def test_after_a_run_the_status_file_shows_no_run_going(store, cfg):
+    full(store, cfg, FakeModel(keep()), steps=("ingest", "kb"))
+    assert published()["run"]["active"] is None
+    assert published()["run"]["last"]["status"] == "ok"
+
+
+def test_after_a_dashboard_run_the_status_file_shows_no_run_going(cfg, hearth_home):
+    from fastapi.testclient import TestClient
+
+    from hearth.web import app as web
+    client = TestClient(web.create_app(cfg, "t" * 32, model_factory=FakeWriterModel))
+    client.headers["x-hearth-token"] = "t" * 32
+    assert client.post("/api/run", params={"steps": "kb"}).json()["ok"]
+    for _ in range(200):
+        if not client.get("/api/state").json()["run"]["running"]:
+            break
+        time.sleep(0.05)
+    assert published()["run"]["active"] is None
+
+
+def test_a_skip_recorded_during_a_run_is_not_the_last_run(store, cfg):
+    first = store.start_run(origin="dashboard", pid=os.getpid())
+    store.record_run("nightly", "skipped", {"reason": "a run is already in progress"})
+    time.sleep(0.01)
+    store.finish_run(first, "model-down", {"problems": {"model": "Ollama unreachable at x"}})
+    snap = status.snapshot(cfg, store)
+    assert snap["run"]["last"]["status"] == "model-down"
+    assert [w["id"] for w in snap["attention"]] == ["model-down"]
+
+
+def test_a_skipped_night_does_not_hide_what_the_last_real_run_found(store, cfg):
+    blocked = ListSource("notes", [], error=__import__("hearth").sources.SourceUnavailable(
+        "needs Full Disk Access"))
+    full(store, cfg, FakeModel(keep()), {"notes": blocked}, origin="nightly",
+         precheck=lambda: None)
+    store.record_run("nightly", "skipped", {"reason": "on battery"})
+    ids = [w["id"] for w in status.snapshot(cfg, store)["attention"]]
+    assert ids == ["source:notes"]
+    full(store, cfg, FakeModel(keep()), origin="nightly", precheck=lambda: "Ollama unreachable")
+    store.record_run("nightly", "skipped", {"reason": "on battery"})
+    assert "model-down" in [w["id"] for w in status.snapshot(cfg, store)["attention"]]
+
+
+class StopsOnSecond(FakeModel):
+    def __init__(self, error):
+        super().__init__(keep())
+        self.error = error
+
+    def chat_json(self, *a, **k):
+        if len(self.calls) >= 1:
+            raise self.error
+        return super().chat_json(*a, **k)
+
+
+@pytest.mark.parametrize("error, status_", [(KeyboardInterrupt(), "stopped"),
+                                            (RuntimeError("boom"), "failed")])
+def test_a_run_stopped_mid_ingest_keeps_its_counts_and_problems(store, cfg, error, status_):
+    blocked = ListSource("notes", [], error=__import__("hearth").sources.SourceUnavailable(
+        "needs Full Disk Access"))
+    src = {"notes": blocked, "files": ListSource("files", [mk("a"), mk("b"), mk("c")])}
+    with pytest.raises(type(error)):
+        full(store, cfg, StopsOnSecond(error), src)
+    [row] = runs(store)
+    c = counters(row)
+    assert row["status"] == status_ and c["files.read"] == 3 and c["processed"] == 1
+    assert "notes" in c["problems"]
+    if status_ == "failed":
+        assert c["problems"]["run"] == "an unexpected error (RuntimeError)"
+        assert "boom" not in json.dumps(c)
+
+
+def test_hearth_ingest_is_labelled_as_itself(hearth_home, monkeypatch):
+    from hearth import sources as sources_mod
+    seen = {}
+
+    class Watching(ListSource):
+        def read(self, cursor):
+            seen["holder"] = runlock.holder()
+            return super().read(cursor)
+    monkeypatch.setattr(sources_mod, "build", lambda cfg: {"files": Watching("files", [])})
+    monkeypatch.setattr("hearth.llm.OllamaClient", lambda cfg: FakeModel(keep()))
+    assert cli.main(["ingest"]) == 0
+    assert seen["holder"]["origin"] == "ingest" and seen["holder"]["step"] == "reading and triaging"
+
+
+def v3_database(rows=()):
+    path = config.data_dir() / "state.db"
+    config.ensure_private_dir(config.data_dir())
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    for version in (1, 2, 3):
+        conn.executescript(store_mod.MIGRATIONS[version])
+    conn.execute("PRAGMA user_version=3")
+    for started, finished, status_ in rows:
+        conn.execute("INSERT INTO runs (started_at, finished_at, status) VALUES (?, ?, ?)",
+                     (started, finished, status_))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_the_upgrade_closes_runs_left_running_by_older_versions(hearth_home, cfg):
+    v3_database([(1, None, "running"), (2, 3, "ok")])
+    with Store() as s:
+        assert [r["status"] for r in runs(s)] == ["interrupted", "ok"]
+        assert status.snapshot(cfg, s)["run"]["interrupted"] == 0
+
+
+def test_an_interrupted_upgrade_changes_nothing_and_the_next_one_works(hearth_home, monkeypatch):
+    path = v3_database([(1, None, "running")])
+    real = Store._add_columns
+
+    def half(self, wanted):
+        real(self, wanted[:1])
+        raise sqlite3.OperationalError("power cut")
+    monkeypatch.setattr(Store, "_add_columns", half)
+    with pytest.raises(sqlite3.OperationalError):
+        Store()
+    conn = sqlite3.connect(path)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert "origin" not in {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+    conn.close()
+    monkeypatch.setattr(Store, "_add_columns", real)
+    with Store() as s:
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+
+
+def test_many_processes_opening_an_old_database_at_once_all_succeed(hearth_home):
+    v3_database()
+    code = "from hearth.store import Store\nwith Store() as s: pass\n"
+    procs = [subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.PIPE)
+             for _ in range(5)]
+    results = [(p.wait(), p.stderr.read().decode()) for p in procs]
+    assert all(rc == 0 for rc, _ in results), results
+    with Store() as s:
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+
+
+@pytest.mark.parametrize("damage", ["newer", "garbage"])
+def test_doctor_reports_a_database_it_cannot_read_instead_of_crashing(hearth_home, cfg, damage):
+    path = config.db_path()
+    config.ensure_private_dir(path.parent)
+    if damage == "newer":                          # a future Hearth's database
+        v3_database()
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA user_version=99")
+        conn.commit()
+        conn.close()
+    else:
+        path.write_bytes(os.urandom(4096))
+    check = doctor.check_nightly(cfg, live={"installed": True, "loaded": True})
+    if damage == "garbage":
+        assert check.status == doctor.FAIL and "can't be read" in check.detail
+    else:
+        assert check.status == doctor.WARN        # readable: just no runs recorded
+        conn = sqlite3.connect(path)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 99   # never upgraded
+        conn.close()
+
+
+def test_hearth_run_shows_the_cause_and_prints_as_it_goes(hearth_home, monkeypatch, capsys):
+    from hearth import kb
+
+    order = []
+
+    def broken(*a, **k):
+        order.append(capsys.readouterr().out)     # what was printed before this step
+        raise CloudError("anthropic: HTTP 401")
+    monkeypatch.setattr(kb, "build", broken)
+    monkeypatch.setattr("hearth.llm.OllamaClient", lambda cfg: FakeModel(keep()))
+    docs = hearth_home / "Documents"
+    docs.mkdir()
+    (docs / "note.md").write_text("A document with enough text to be worth keeping.")
+    assert cli.main(["run"]) == 1
+    assert "Read 1 new item(s)" in order[0]        # printed before the next step began
+    err = capsys.readouterr().err
+    assert "stopped: the cloud model failed" in err and "anthropic: HTTP 401" in err
