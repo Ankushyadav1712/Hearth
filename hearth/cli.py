@@ -255,16 +255,19 @@ def cmd_kb(args: argparse.Namespace) -> int:
     return 0
 
 
-def _show_card(card: dict, detail: bool = False) -> None:
+def _show_card(card: dict, detail: bool = False, runner=None) -> None:
     from . import actions
 
-    print(f"[{card['id']}] {card['title']}")
-    print(f"      why: {card['why']}")
+    print(f"[{card['id']}] {actions.clean_text(card['title'] or '')}")
+    print(f"      why: {actions.clean_text(card['why'] or '')}")
     print(f"      action: {card['action_type']}")
     for line in actions.preview(card["action_type"], card["params"]):
         label, _, value = line.partition(": ")
         value = value if detail or len(value) <= 160 else value[:157] + "..."
         print(f"        {label}: {value}")
+    if detail:
+        print(f"      what happens: "
+              f"{actions.consequence(card['action_type'], card['params'], runner)}")
     if detail and card["sources"]:
         print(f"      from: {', '.join(card['sources'])}")
     if card["result"]:
@@ -343,8 +346,10 @@ def cmd_cards(args: argparse.Namespace) -> int:
             _show_card(store.get_card(args.id), detail=True)
             return 0
 
-        # fire
-        _show_card(card, detail=True)
+        # fire: what runs is exactly what was shown here, or nothing
+        runner = actions.Runner.from_config(cfg, dry_run=args.dry_run)
+        _show_card(card, detail=True, runner=runner)
+        shown = cards.confirm_digest(card, runner)
         if not args.yes:
             try:
                 answer = input("\nRun this now? [y/N] ").strip().lower()
@@ -353,9 +358,12 @@ def cmd_cards(args: argparse.Namespace) -> int:
             if answer not in ("y", "yes"):
                 print("Left it alone.")
                 return 0
-        runner = actions.Runner.from_config(cfg, dry_run=args.dry_run)
         try:
-            result = cards.fire(store, args.id, runner)
+            result = cards.fire(store, args.id, runner, expect=shown)
+        except cards.Changed:
+            print(f"Did not run: card {args.id} changed since it was shown. Look again with "
+                  f"`hearth cards show {args.id}`.", file=sys.stderr)
+            return 1
         except (actions.ActionError, cards.NotFireable) as e:
             print(f"Did not run: {e}", file=sys.stderr)
             return 1

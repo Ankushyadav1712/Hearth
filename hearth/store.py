@@ -429,6 +429,31 @@ class Store:
                 (status, result, card_id),
             )
 
+    def claim_card(self, card_id: int) -> bool:
+        """Take a pending card for firing. Exactly one caller can win: the menu, the dashboard
+        and the CLI firing the same card at once run it once."""
+        with self.tx():
+            cur = self.conn.execute(
+                "UPDATE cards SET status='approved', claimed_at=? WHERE id=? AND status='pending'",
+                (time.time(), card_id))
+        return cur.rowcount == 1
+
+    def finish_card(self, card_id: int, status: str, result: str) -> None:
+        with self.tx():
+            self.conn.execute(
+                "UPDATE cards SET status=?, result=? WHERE id=? AND status='approved'",
+                (status, result, card_id))
+
+    def dismiss_card(self, card_id: int, stuck_after: float) -> bool:
+        """Dismiss a pending card, or one claimed for firing longer ago than `stuck_after`
+        seconds that never finished (the process died mid-fire)."""
+        with self.tx():
+            cur = self.conn.execute(
+                "UPDATE cards SET status='dismissed' WHERE id=? AND (status='pending' OR "
+                "(status='approved' AND COALESCE(claimed_at, 0) < ?))",
+                (card_id, time.time() - stuck_after))
+        return cur.rowcount == 1
+
     def update_card_params(self, card_id: int, params: dict) -> None:
         with self.tx():
             self.conn.execute(

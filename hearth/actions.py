@@ -18,10 +18,11 @@ from __future__ import annotations
 import re
 import subprocess
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from . import config
 
@@ -46,11 +47,28 @@ class Field:
     help: str = ""
 
 
+# Characters that change how text looks without being visible: bidi overrides and isolates
+# (which can reverse a file name or a link), zero-width spaces, BOM, line and paragraph
+# separators. Private-use characters render as nothing or as something unpredictable. Kept:
+# the zero-width joiners (U+200C, U+200D) that emoji sequences and scripts like Hindi need.
+_INVISIBLE = frozenset(chr(c) for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A),
+                                        0x200E, 0x200F, 0x061C, 0x200B, 0xFEFF, 0x2028,
+                                        0x2029))
+
+
+def clean_text(value: str) -> str:
+    """Text as it will be shown and used: no control characters (newlines kept), no invisible
+    or direction-changing characters, no private-use characters. Never raises."""
+    value = value.replace("\r", "")
+    return "".join(c for c in value
+                   if (c == "\n" or c >= " ") and c != "\x7f" and c not in _INVISIBLE
+                   and unicodedata.category(c) != "Co")
+
+
 def _text(value, max_len: int) -> str:
     if not isinstance(value, str):
         raise ActionError("expected text")
-    cleaned = value.replace("\r", "").strip()
-    cleaned = "".join(c for c in cleaned if c == "\n" or c >= " ")
+    cleaned = clean_text(value).strip()
     if not cleaned:
         raise ActionError("empty value")
     if len(cleaned) > max_len:
@@ -99,7 +117,7 @@ def _validate_field(f: Field, value):
             raise ActionError("only https:// links are allowed")
         if re.search(r"[\s<>\"']", url):
             raise ActionError("link contains invalid characters")
-        return url
+        return _ascii_host(url)
     if f.kind == "datetime":
         parse_datetime(value)
         return value.strip()
@@ -117,6 +135,36 @@ def _validate_field(f: Field, value):
             raise ActionError("must be a plain file name")
         return name if name.endswith(".md") else f"{name}.md"
     raise ActionError(f"unknown field kind {f.kind}")  # pragma: no cover - programming error
+
+
+def _ascii_host(url: str) -> str:
+    """The link with its host in the form the browser will actually visit: a lookalike like
+    "аpple.com" (Cyrillic а) becomes xn--pple-43d.com, so it can't pass for apple.com."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        raise ActionError("not a valid link") from None
+    if not host:
+        raise ActionError("the link has no host")
+    if parts.username is not None or parts.password is not None:
+        # https://apple.com@evil.example goes to evil.example.
+        raise ActionError("links with a user name in them aren't allowed")
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        raise ActionError("the link's host isn't a valid name") from None
+    netloc = ascii_host + (f":{port}" if port is not None else "")
+    return urlunsplit((parts.scheme.lower(), netloc, parts.path, parts.query, parts.fragment))
+
+
+def link_host(url: str) -> str | None:
+    """The host a link goes to, as the browser will see it (None if it isn't a valid link)."""
+    try:
+        return urlsplit(_ascii_host(url)).hostname
+    except ActionError:
+        return None
 
 
 # --- actions --------------------------------------------------------------------------------
@@ -165,7 +213,7 @@ class Runner:
         return cls(kb_dir=cfg.kb_dir, dry_run=dry_run, email=cfg.actions.email,
                    gmail_account=cfg.actions.gmail_account)
 
-    def osascript(self, script: str, args: list[str]) -> str:
+    def osascript(self, script: str, args: list[str], app: str = "the app") -> str:
         if self.dry_run:
             return "dry run: not executed"
         try:
@@ -176,7 +224,7 @@ class Runner:
         except subprocess.TimeoutExpired as e:
             raise ActionError("the app did not respond") from e
         if proc.returncode != 0:
-            raise ActionError(_apple_error(proc.stderr))
+            raise ActionError(_apple_error(proc.stderr, app))
         return proc.stdout.strip()
 
     def open_url(self, url: str) -> str:
@@ -206,10 +254,14 @@ class Runner:
         return f"saved {path}"
 
 
-def _apple_error(stderr: str) -> str:
+def _apple_error(stderr: str, app: str = "the app") -> str:
     text = " ".join(stderr.split())
     if "-1743" in text or "not allowed" in text.lower():
-        return ("macOS blocked this. Allow your terminal to control the app in System Settings "
+        from .sources.base import fda_app
+
+        # Permission belongs to whatever started Hearth: a terminal, or under launchd (the
+        # nightly job, the menu bar's helper) the Python app itself.
+        return (f"macOS blocked this. Allow {fda_app()} to control {app} in System Settings "
                 "→ Privacy & Security → Automation, then try again.")
     return text[:200] or "the app reported an error"
 
@@ -289,14 +341,16 @@ def _run_reminder(runner: Runner, p: dict) -> str:
     due = p.get("due")
     parts = [str(x) for x in parse_datetime(due)] if due else ["0", "0", "0", "0", "0"]
     runner.osascript(REMINDER_SCRIPT,
-                     [p["title"], p.get("notes", ""), "1" if due else "0", *parts])
+                     [p["title"], p.get("notes", ""), "1" if due else "0", *parts],
+                     app="Reminders")
     return "reminder created in Reminders"
 
 
 def _run_event(runner: Runner, p: dict) -> str:
     y, mo, d, hh, mm = parse_datetime(p["start"])
     runner.osascript(EVENT_SCRIPT, [p["title"], p.get("notes", ""), str(y), str(mo), str(d),
-                                    str(hh), str(mm), str(p.get("minutes", "60"))])
+                                    str(hh), str(mm), str(p.get("minutes", "60"))],
+                     app="Calendar")
     return "event created in Calendar (check it before it matters)"
 
 
@@ -333,7 +387,7 @@ def _run_email_draft(runner: Runner, p: dict) -> str:
         runner.open_url(short)
         return ("Gmail draft opened in your browser without the body, which was too long for a "
                 "link — it is on your clipboard, paste it in (⌘V). Nothing was sent")
-    runner.osascript(MAIL_DRAFT_SCRIPT, [p["subject"], p["body"], *p["to"]])
+    runner.osascript(MAIL_DRAFT_SCRIPT, [p["subject"], p["body"], *p["to"]], app="Mail")
     return "draft opened in Mail — nothing was sent"
 
 
@@ -419,7 +473,55 @@ def validate(name: str, params) -> dict:
 
 
 def preview(name: str, params: dict) -> list[str]:
-    return get(name).preview(params)
+    """What the card will do, line by line, cleaned the same way firing would clean it."""
+    try:
+        shown = validate(name, params)
+    except ActionError:
+        # Shown anyway (it will be refused if fired), with invisible characters removed.
+        shown = {k: [clean_text(x) for x in v if isinstance(x, str)] if isinstance(v, list)
+                 else clean_text(v) if isinstance(v, str) else v for k, v in params.items()}
+    return get(name).preview(shown)
+
+
+VERBS = {"create_reminder": "Create reminder", "create_calendar_event": "Add to Calendar",
+         "draft_email": "Open draft", "create_note": "Save note", "open_url": "Open link",
+         "copy_to_clipboard": "Copy"}
+
+
+def verb(name: str) -> str:
+    """The button that runs it, e.g. "Create reminder"."""
+    get(name)
+    return VERBS[name]
+
+
+def consequence(name: str, params: dict, runner: "Runner | None" = None) -> str:
+    """What will happen, in one plain sentence, before anything happens."""
+    action = get(name)
+    try:
+        p = action.validate(params)
+    except ActionError as e:
+        return f"Can't run as it is: {e}."
+    if name == "create_reminder":
+        due = f", due {p['due']}" if p.get("due") else ""
+        return f"Adds a reminder to Reminders{due}. You can change or delete it there."
+    if name == "create_calendar_event":
+        return (f"Adds an event to your calendar on {p['start']} for {p.get('minutes', '60')} "
+                "minutes. Nobody is invited.")
+    if name == "draft_email":
+        n = len(p["to"])
+        who = f"{n} recipient{'s' if n != 1 else ''}"
+        if runner is not None and runner.email == "gmail":
+            url = gmail_compose_url(p["to"], p["subject"], p["body"], runner.gmail_account)
+            extra = ("" if len(url) <= GMAIL_MAX_URL else
+                     " The body is too long for a link, so it goes to your clipboard instead.")
+            return (f"Opens a Gmail draft to {who} in your browser; the draft travels to Google "
+                    f"inside the link.{extra} Nothing is sent.")
+        return f"Opens a draft to {who} in Mail. Nothing is sent."
+    if name == "create_note":
+        return "Saves a note in the Drafts folder of your knowledge base."
+    if name == "open_url":
+        return f"Opens {link_host(p['url'])} in your browser."
+    return "Copies the text to your clipboard, replacing what's there."
 
 
 def describe_all() -> str:

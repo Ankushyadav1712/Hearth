@@ -120,13 +120,14 @@ def test_fire_dry_run_then_real(client, store, cfg):
     assert dry["ok"] and "dry run" in dry["result"]
     assert store.get_card(card_id)["status"] == "pending"
 
-    real = client.post(f"/api/cards/{card_id}/fire").json()
+    confirm = client.get("/api/cards").json()[0]["confirm"]
+    real = client.post(f"/api/cards/{card_id}/fire", params={"expect": confirm}).json()
     assert real["ok"] and "saved" in real["result"]
     assert (cfg.kb_dir / "Drafts" / "Checklist.md").exists()
     assert store.get_card(card_id)["status"] == "done"
     assert store.recent("audit")[0]["outcome"].startswith("done")
 
-    again = client.post(f"/api/cards/{card_id}/fire")
+    again = client.post(f"/api/cards/{card_id}/fire", params={"expect": confirm})
     assert again.status_code == 400 and "not pending" in again.json()["error"]
 
 
@@ -135,8 +136,22 @@ def test_edit_then_fire_uses_new_params(client, store, cfg):
     auth(client)
     edited = client.patch(f"/api/cards/{card_id}", json={"title": "Packing list"}).json()
     assert edited["ok"] and edited["params"]["title"] == "Packing list"
-    client.post(f"/api/cards/{card_id}/fire")
+    client.post(f"/api/cards/{card_id}/fire", params={"expect": edited["confirm"]})
     assert (cfg.kb_dir / "Drafts" / "Packing list.md").exists()
+
+
+def test_fire_needs_the_confirmation_the_page_was_shown(client, store, cfg):
+    card_id = seed_card(store)
+    auth(client)
+    shown = client.get("/api/cards").json()[0]
+    assert shown["verb"] == "Save note" and "Drafts" in shown["consequence"]
+    missing = client.post(f"/api/cards/{card_id}/fire")
+    assert missing.status_code == 400 and "confirmation" in missing.json()["error"]
+    client.patch(f"/api/cards/{card_id}", json={"title": "Changed elsewhere"})
+    stale = client.post(f"/api/cards/{card_id}/fire", params={"expect": shown["confirm"]})
+    assert stale.status_code == 409 and stale.json()["changed"] is True
+    assert store.get_card(card_id)["status"] == "pending"
+    assert not (cfg.kb_dir / "Drafts").exists() and store.recent("audit") == []
 
 
 def test_edit_rejects_invalid_params(client, store):

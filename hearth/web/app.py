@@ -99,18 +99,36 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
 
     @app.get("/api/cards")
     def api_cards(status: str = "pending", _=api, s: Store = Depends(store)):
+        runner = actions.Runner.from_config(cfg)
         out = []
         for card in s.list_cards(status or None):
-            card["preview"] = actions.preview(card["action_type"], card["params"])
-            card["fields"] = [f.name for f in actions.get(card["action_type"]).fields]
+            name = card["action_type"]
+            card["title"] = actions.clean_text(card["title"] or "")
+            card["why"] = actions.clean_text(card["why"] or "")
+            card["preview"] = actions.preview(name, card["params"])
+            card["fields"] = [f.name for f in actions.get(name).fields]
+            card["verb"] = actions.verb(name)
+            card["consequence"] = actions.consequence(name, card["params"], runner)
+            card["link_host"] = (actions.link_host(card["params"].get("url", ""))
+                                 if name == "open_url" else None)
+            card["confirm"] = cards.confirm_digest(card, runner)
             out.append(card)
         return out
 
     @app.post("/api/cards/{card_id}/fire")
-    def api_fire(card_id: int, dry_run: bool = False, _=api, s: Store = Depends(store)):
+    def api_fire(card_id: int, dry_run: bool = False, expect: str = "", at: float | None = None,
+                 _=api, s: Store = Depends(store)):
         runner = actions.Runner.from_config(cfg, dry_run=dry_run)
+        if not dry_run and not expect:
+            # Only what the user was shown may run: the page sends the card's confirm digest.
+            return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
+                                status_code=400)
         try:
-            return {"ok": True, "result": cards.fire(s, card_id, runner)}
+            return {"ok": True, "result": cards.fire(s, card_id, runner, expect=expect or None,
+                                                     at=at)}
+        except cards.Changed as e:
+            return JSONResponse({"ok": False, "error": str(e), "changed": True},
+                                status_code=409)
         except (actions.ActionError, cards.NotFireable) as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
 
@@ -131,7 +149,9 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             params = cards.edit(s, card_id, {k: str(v) for k, v in body.items()})
         except (actions.ActionError, cards.NotFireable) as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-        return {"ok": True, "params": params}
+        card = s.get_card(card_id)
+        return {"ok": True, "params": params,
+                "confirm": cards.confirm_digest(card, actions.Runner.from_config(cfg))}
 
     @app.get("/api/notes")
     def api_notes(_=api):

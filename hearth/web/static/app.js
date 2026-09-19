@@ -85,7 +85,10 @@ function cardView(card) {
       const original = Array.isArray(card.params[key]) ? card.params[key].join(", ") : String(card.params[key]);
       if (input.value !== original) changed[key] = input.value;
     }
-    if (Object.keys(changed).length) await api(`/api/cards/${card.id}`, { method: "PATCH", body: JSON.stringify(changed) });
+    if (Object.keys(changed).length) {
+      const res = await api(`/api/cards/${card.id}`, { method: "PATCH", body: JSON.stringify(changed) });
+      card.confirm = res.confirm;      // what runs is what is now shown
+    }
   };
 
   const act = async (fn, working) => {
@@ -104,7 +107,7 @@ function cardView(card) {
   fire.onclick = () =>
     act(async () => {
       await save();
-      const res = await api(`/api/cards/${card.id}/fire`, { method: "POST" });
+      const res = await api(`/api/cards/${card.id}/fire?expect=${encodeURIComponent(card.confirm)}`, { method: "POST" });
       message.className = "msg ok";
       message.textContent = res.result;
       setTimeout(loadCards, 1200);
@@ -129,6 +132,7 @@ function cardView(card) {
     el("h3", { textContent: card.title }),
     el("p", { className: "why", textContent: card.why }),
     list,
+    el("p", { className: "why", textContent: card.consequence }),
     el("div", { className: "actions" }, fire, dry, drop,
       el("span", { className: "kind", textContent: card.action_type }), message));
 }
