@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -199,6 +200,72 @@ def check_power() -> Check:
     return Check("Power", OK, f"on {source} (nightly runs require AC by default)")
 
 
+def check_nightly(cfg: config.Config, store=None, live: dict | None = None,
+                  now: float | None = None) -> Check:
+    """Is the nightly run happening? Read-only: the job's state and the recorded runs."""
+    import time
+
+    from . import scheduler, status
+
+    live = live if live is not None else scheduler.status()
+    if not live["installed"]:
+        return Check("Nightly run", WARN, "not scheduled", "Run `hearth schedule install`.")
+    if not live["loaded"]:
+        return Check("Nightly run", FAIL, "installed but not loaded, so it won't run",
+                     "Run `hearth schedule install`.")
+    now = time.time() if now is None else now
+
+    def last(s):
+        return s.last_run(statuses=status.SUCCESS), s.last_run(origin="nightly")
+
+    if store is not None:
+        success, nightly = last(store)
+    else:
+        try:
+            success, nightly = _read_runs()
+        except (sqlite3.Error, OSError) as e:
+            return Check("Nightly run", FAIL, f"state.db can't be read ({type(e).__name__})",
+                         f"Check {config.db_path()}: it may be from a newer Hearth, damaged, "
+                         "or busy with another process.")
+    when = (success or {}).get("finished_at")
+    if not isinstance(when, (int, float)):
+        when = None                          # odd data in the database: treat as no run
+    if when is None or now - when > status.OVERDUE:
+        why = status._run_view(nightly) or {}
+        reason = why.get("reason") or why.get("status")
+        detail = ("loaded, but no successful run yet" if when is None else
+                  f"loaded, but the last successful run was {status._ago(now - when)} ago")
+        return Check("Nightly run", WARN, detail + (f" (last nightly attempt: {reason})"
+                                                    if reason else ""),
+                     "See `hearth status`; `hearth run` runs one now.")
+    return Check("Nightly run", OK, f"loaded; last successful run {status._ago(now - when)} ago")
+
+
+def _read_runs() -> tuple[dict | None, dict | None]:
+    """The last successful run and the last nightly attempt, read without opening the Store:
+    doctor never upgrades or writes the database, and a newer, locked or damaged one is
+    reported, not raised."""
+    from . import status
+
+    path = config.db_path()
+    if not path.exists():
+        return None, None
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+    try:
+        conn.row_factory = sqlite3.Row
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
+        order = " ORDER BY COALESCE(finished_at, started_at) DESC, id DESC LIMIT 1"
+        ok = ",".join(f"'{s}'" for s in status.SUCCESS)
+        success = conn.execute(f"SELECT * FROM runs WHERE finished_at IS NOT NULL AND "
+                               f"status IN ({ok})" + order).fetchone()
+        nightly = (conn.execute("SELECT * FROM runs WHERE finished_at IS NOT NULL AND "
+                                "origin='nightly'" + order).fetchone()
+                   if "origin" in cols else None)
+        return (dict(success) if success else None), (dict(nightly) if nightly else None)
+    finally:
+        conn.close()
+
+
 def check_kb_dir(cfg: config.Config) -> Check:
     kb = cfg.kb_dir
     if kb.exists():
@@ -217,5 +284,6 @@ def run_all() -> list[Check]:
     checks += check_ollama(cfg)
     if (ocr_check := check_text_recognition(cfg)) is not None:
         checks.append(ocr_check)
-    checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_kb_dir(cfg)]
+    checks += [check_disk(), check_full_disk_access(cfg), check_power(), check_nightly(cfg),
+               check_kb_dir(cfg)]
     return checks

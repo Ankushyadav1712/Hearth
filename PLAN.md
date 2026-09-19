@@ -191,8 +191,9 @@ deny = ["Health/*"]
 | M6 | MCP server | local stdio server + perms + access log | Claude Desktop can query KB; denied folders invisible |
 | M7 | Dashboard | FastAPI + static UI | review/approve cards, browse KB, view egress/audit logs |
 | M8 | Scheduling & polish | LaunchAgent, README, wipe command | nightly run on AC power; `hearth wipe` removes everything |
-| v1.1 | Local Apple Mail/Calendar/Reminders sources, image triage (vision), cost meter for cloud |
-| v2 | Native SwiftUI menu-bar app wrapping the core; hotkey "Sidekick" with previewed actions |
+| v1.1 | Local Apple Mail/Calendar/Reminders sources (D), image understanding (E), cost meter for cloud |
+| F | Menu-bar app, in four PRs: F1 status (every run recorded, `hearth status`, doctor check), F2 safe firing, F3 read-only menu bar, F4 acting from the menu. Plan: [PLAN-F.md](PLAN-F.md) (approved 2026-09-19) | the app shows the last run and warns when runs stop; cards run from the menu, confirm-first |
+| v2 | The hotkey "Sidekick" with previewed actions (the menu bar itself is F) |
 | v3 | Sandboxed computer use (separate macOS user / VM), Windows/Linux sources, enterprise connectors |
 
 ## 9. Testing strategy

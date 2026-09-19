@@ -17,7 +17,7 @@ from typing import Any, Iterator
 
 from . import config
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS items (
@@ -113,8 +113,18 @@ CREATE TABLE IF NOT EXISTS topic_aliases (
 );
 """
 
+# v4 adds columns, which SQLite can't do "if not exists": _migrate adds only the missing ones.
+# runs.origin: who started a run (nightly, manual, ingest, dashboard, menubar; '' = before v4);
+# runs.pid: the process running it, so a run whose process died shows as interrupted;
+# cards.claimed_at: when a card was claimed for firing, so one stuck mid-fire can be seen.
+V4_COLUMNS = [("runs", "origin", "TEXT NOT NULL DEFAULT ''"), ("runs", "pid", "INTEGER"),
+              ("cards", "claimed_at", "REAL")]
+# Runs still marked running at the upgrade belong to processes from before it (killed without
+# finishing): they were interrupted, whatever they're doing is over.
+SCHEMA_V4 = "UPDATE runs SET status='interrupted' WHERE status='running';"
+
 # MIGRATIONS[n] upgrades a database from version n-1 to n.
-MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3}
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4}
 
 
 # When an item became "news": its own date, but never later than when Hearth read it. Upcoming
@@ -138,15 +148,36 @@ class Store:
         self._migrate()
 
     def _migrate(self) -> None:
+        """Bring the database up to SCHEMA_VERSION in one transaction: a crash half-way leaves
+        it as it was, and processes opening it at the same moment wait for one another (the
+        version is read again once the write lock is held)."""
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise RuntimeError(
                 f"state.db schema v{version} is newer than this Hearth (v{SCHEMA_VERSION})"
             )
-        for target in range(version + 1, SCHEMA_VERSION + 1):
-            with self.tx():
-                self.conn.executescript(MIGRATIONS[target])
-                self.conn.execute(f"PRAGMA user_version={target}")
+        if version == SCHEMA_VERSION:
+            return
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+                for target in range(version + 1, SCHEMA_VERSION + 1):
+                    if target == 4:
+                        self._add_columns(V4_COLUMNS)
+                    for statement in _statements(MIGRATIONS[target]):
+                        self.conn.execute(statement)
+                    self.conn.execute(f"PRAGMA user_version={target}")
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+
+    def _add_columns(self, wanted: list[tuple[str, str, str]]) -> None:
+        for table, column, kind in wanted:
+            have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if column not in have:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     def close(self) -> None:
         self.conn.close()
@@ -437,10 +468,65 @@ class Store:
 
     # --- runs -----------------------------------------------------------------------------
 
-    def start_run(self) -> int:
+    def start_run(self, origin: str = "", pid: int | None = None) -> int:
         with self.tx():
-            cur = self.conn.execute("INSERT INTO runs (started_at) VALUES (?)", (time.time(),))
+            cur = self.conn.execute("INSERT INTO runs (started_at, origin, pid) VALUES (?, ?, ?)",
+                                    (time.time(), origin, pid))
         return cur.lastrowid
+
+    def record_run(self, origin: str, status: str, counters: dict) -> int:
+        """A run that finished before it began (skipped on battery, or another run busy)."""
+        self.mark_interrupted()
+        now = time.time()
+        with self.tx():
+            cur = self.conn.execute(
+                "INSERT INTO runs (started_at, finished_at, status, counters, origin, pid) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (now, now, status, json.dumps(counters), origin, os.getpid()))
+        return cur.lastrowid
+
+    def mark_interrupted(self, alive=None) -> int:
+        """Runs still recorded as running whose process is gone (a crash, a kill, a logout)
+        become 'interrupted'. `alive(pid)` is injectable for tests."""
+        alive = alive or _pid_alive
+        rows = self.conn.execute("SELECT id, pid FROM runs WHERE status='running'").fetchall()
+        dead = [r["id"] for r in rows if not (r["pid"] and alive(r["pid"]))]
+        with self.tx():
+            self.conn.executemany(
+                "UPDATE runs SET status='interrupted', finished_at=COALESCE(finished_at, ?) "
+                "WHERE id=?", [(time.time(), i) for i in dead])
+        return len(dead)
+
+    def last_run(self, *, origin: str | None = None, finished_only: bool = True,
+                 statuses: tuple[str, ...] | None = None,
+                 exclude: tuple[str, ...] = ()) -> dict | None:
+        """The run that finished last (a skip recorded while a long run was going is older
+        than that run's end), optionally of one origin or with or without some statuses."""
+        sql, args = "SELECT * FROM runs WHERE 1=1", []
+        if origin is not None:
+            sql += " AND origin=?"
+            args.append(origin)
+        if finished_only:
+            sql += " AND finished_at IS NOT NULL"
+        if statuses:
+            sql += f" AND status IN ({','.join('?' * len(statuses))})"
+            args += list(statuses)
+        if exclude:
+            sql += f" AND status NOT IN ({','.join('?' * len(exclude))})"
+            args += list(exclude)
+        sql += " ORDER BY COALESCE(finished_at, started_at) DESC, id DESC LIMIT 1"
+        row = self.conn.execute(sql, args).fetchone()
+        return dict(row) if row else None
+
+    def running_runs(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM runs WHERE status='running' ORDER BY id")]
+
+    def counts(self) -> dict[str, int]:
+        one = lambda sql: self.conn.execute(sql).fetchone()[0]  # noqa: E731
+        return {"cards": one("SELECT COUNT(*) FROM cards WHERE status='pending'"),
+                "kept": one("SELECT COUNT(*) FROM items WHERE verdict='keep'"),
+                "notes": one("SELECT COUNT(*) FROM kb_notes WHERE deleted=0")}
 
     def finish_run(self, run_id: int, status: str, counters: dict) -> None:
         with self.tx():
@@ -448,6 +534,34 @@ class Store:
                 "UPDATE runs SET finished_at=?, status=?, counters=? WHERE id=?",
                 (time.time(), status, json.dumps(counters), run_id),
             )
+
+
+def _statements(script: str) -> list[str]:
+    """A migration script as single statements (execute() takes one at a time; executescript
+    would commit and end the transaction)."""
+    out, buffer = [], ""
+    for line in script.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            if buffer.strip():
+                out.append(buffer.strip())
+            buffer = ""
+    if buffer.strip() and not all(ln.strip().startswith("--") or not ln.strip()
+                                  for ln in buffer.splitlines()):
+        out.append(buffer.strip())
+    return out
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True                  # alive, just not ours
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
 
 
 def _item(row: sqlite3.Row) -> dict:

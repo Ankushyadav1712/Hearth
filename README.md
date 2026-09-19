@@ -218,6 +218,28 @@ logging to `~/.hearth/logs/nightly.log`. It skips the run on battery unless you 
 `require_ac_power = false`. **Hearth never wakes your Mac**: if it's asleep, macOS runs the job
 at the next wake.
 
+### Is it running?
+
+```sh
+.venv/bin/hearth status          # last run, nightly job, what needs attention
+.venv/bin/hearth status --json   # the same as a document (the menu bar reads this)
+```
+
+Every run leaves a record, whoever starts it (the nightly job, `hearth run`, the dashboard),
+including runs skipped on battery, runs that found the model down, and runs that were
+interrupted. Only one run happens at a time: a second one waits a few seconds, then is recorded
+as skipped. `hearth status` warns, with the fix, when:
+
+- the nightly job is installed but not loaded (so it won't run), or isn't scheduled;
+- there's been no successful run for 26 hours, or the nightly job hasn't even started for 2
+  days (running by hand can't hide that);
+- the nightly job started but stopped before recording anything, or a run was interrupted;
+- the last run found the local model down, or the nightly job couldn't read a source.
+
+It exits with 1 when something is broken, so it also works in a script. `hearth doctor` has the
+same "Nightly run" check. Both show counts and statuses only, never your content; the same goes
+for `~/.hearth/menubar/status.json`, which every run keeps up to date for the menu bar.
+
 ### Start over
 
 ```sh

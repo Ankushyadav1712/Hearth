@@ -8,12 +8,13 @@ are skipped by content hash, so nothing is lost and nothing is judged twice.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import config, pii, sources, topics, triage
+from . import config, pii, runlock, sources, status, topics, triage
 from .llm import LocalLLMError
 from .store import Store
 
@@ -49,13 +50,19 @@ def ingest(
     limit: int | None = None,
     progress: Progress | None = None,
     source_map: dict[str, sources.Source] | None = None,
+    run_id: int | None = None,
+    on_result: Callable[[IngestResult], None] | None = None,
 ) -> IngestResult:
+    """Read new data and triage it. With `run_id`, the counts go to that run (full_run records
+    and finishes it); without, this is a run of its own (`hearth ingest`)."""
     redactor = pii.Redactor(cfg.privacy.deny_terms)
     counters: Counter = Counter()
     errors: dict[str, str] = {}
     notes: dict[str, list[str]] = {}
     stopped = False
-    run_id = store.start_run()
+    own_run = run_id is None
+    if own_run:
+        run_id = store.start_run(origin="ingest", pid=os.getpid())
     report = progress or (lambda *a: None)
 
     enabled = source_map if source_map is not None else sources.build(cfg)
@@ -148,11 +155,18 @@ def ingest(
         raise
     finally:
         result = IngestResult(counters, errors, stopped, model_down, sources_ok, notes)
-        # Keep the reasons with the run, so "errors: 1" is never a mystery afterwards.
-        store.finish_run(run_id, result.status,
-                         {**counters, "errors": len(errors), "problems": errors,
-                          **({"notes": notes} if notes else {})})
+        if on_result is not None:
+            on_result(result)               # also when interrupted: what was done so far
+        if own_run:
+            # Keep the reasons with the run, so "errors: 1" is never a mystery afterwards.
+            store.finish_run(run_id, result.status, record(result))
     return result
+
+
+def record(result: IngestResult) -> dict:
+    """What a run keeps of an ingest: counts, reasons and counts-only notes, never content."""
+    return {**result.counters, "errors": len(result.errors), "problems": dict(result.errors),
+            **({"notes": result.notes} if result.notes else {})}
 
 
 def forget(store: Store, name: str, keys: list[str]) -> int:
@@ -171,6 +185,167 @@ def forget(store: Store, name: str, keys: list[str]) -> int:
     if touched:
         store.clear_overviews(touched)
     return len(rows)
+
+
+# --- a full run -------------------------------------------------------------------------------
+
+FULL_STEPS = ("ingest", "kb", "cards")
+
+
+@dataclass
+class RunOutcome:
+    status: str                 # ok | partial | failed | model-down | stopped | skipped
+    lines: list[str]            # counts-only summary lines: safe to store, print and publish
+    run_id: int | None = None
+    error: str = ""             # why it stopped, one line (stderr, the dashboard)
+    failed_step: bool = False   # the model or the cloud failed: the CLI exits with 1
+    dropped: list[str] = field(default_factory=list)   # card proposals dropped (terminal only)
+    ingest: IngestResult | None = None
+    nothing_new: bool = False           # the cards step was skipped: nothing new to look at
+    notes_written: int | None = None    # None: the knowledge-base step didn't run
+    cards_new: int | None = None        # None: the cards step didn't run
+
+    @property
+    def exit_code(self) -> int:
+        return 1 if self.failed_step else 0
+
+
+def full_run(cfg: config.Config, store: Store, model: triage.JsonModel, *, origin: str,
+             steps=FULL_STEPS, precheck: Callable[[], str | None] | None = None,
+             step: Callable[[str], None] | None = None, ingest_progress: Progress | None = None,
+             kb_progress: Callable[[str], None] | None = None,
+             on_line: Callable[[str], None] | None = None,
+             wait: float = runlock.WAIT) -> RunOutcome:
+    """One pass: read and triage, update the knowledge base, look for cards.
+
+    Whoever starts it (origin: nightly, manual, dashboard, menubar), it takes the run lock, so
+    two passes never overlap, and it leaves exactly one row in `runs`, whatever happens: a busy
+    lock or a model that's down included. The status file (status.py) follows along.
+    """
+    try:
+        with runlock.hold(origin, wait=wait) as held:
+            return _full_run(cfg, store, model, origin, tuple(steps), precheck,
+                             step or (lambda name: None), ingest_progress, kb_progress,
+                             on_line or (lambda line: None), held)
+    except runlock.RunBusy as busy:
+        reason = str(busy)
+        run_id = store.record_run(origin, "skipped", {"reason": reason})
+        if on_line:
+            on_line(f"skipped: {reason}")
+        return RunOutcome("skipped", [f"skipped: {reason}"], run_id, error=reason)
+    finally:
+        # Published once the lock is released, so it doesn't show this run as still going.
+        status.refresh(cfg, store)
+
+
+def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress, kb_progress,
+              on_line, held) -> RunOutcome:
+    from . import cards, kb
+    from .llm import CloudError, EgressRefused
+
+    def at(name: str) -> None:
+        held.step(name)
+        step(name)
+        status.refresh(cfg, store)
+
+    store.mark_interrupted()
+    run_id = store.start_run(origin=origin, pid=os.getpid())
+    out = RunOutcome("ok", [], run_id)
+    kept: dict = {}
+    partial: dict = {}
+
+    printing = [True]
+
+    def say(line: str) -> None:
+        out.lines.append(line)
+        if printing[0]:
+            try:
+                on_line(line)
+            except (BrokenPipeError, OSError):
+                # The terminal went away (`hearth run | head -1`) or the log is full: the
+                # run carries on and is recorded by what it did, not by what could be shown.
+                printing[0] = False
+
+    status.refresh(cfg, store)
+    try:
+        if precheck is not None:
+            why = precheck()
+            if why:
+                out.status, out.error, out.failed_step = "model-down", why, True
+                kept["problems"] = {"model": why}
+                say(f"stopped: the local model is unavailable ({why})")
+                return out
+        result = None
+        if "ingest" in steps:
+            at("reading and triaging")
+            result = ingest(cfg, store, model, progress=ingest_progress, run_id=run_id,
+                            on_result=lambda r: partial.update(result=r))
+            out.ingest = result
+            out.status = result.status
+            kept = record(result)
+            for line in summarize(result, cfg):
+                say(line)
+            if result.model_down:
+                out.error, out.failed_step = "the local model is unavailable", True
+                say("stopped: the local model is unavailable")
+                return out
+        for name, run_step in (("kb", "updating the knowledge base"),
+                               ("cards", "looking for things worth doing")):
+            if name not in steps:
+                continue
+            if name == "cards" and result is not None and not result.counters["processed"]:
+                out.nothing_new = True
+                say("cards: skipped (nothing new to look at)")
+                continue
+            at(run_step)
+            try:
+                if name == "kb":
+                    built = kb.build(cfg, store, model, progress=kb_progress)
+                    out.notes_written = len(built.written)
+                    say(f"knowledge base: {len(built.written)} note(s) written")
+                else:
+                    made = cards.make(cfg, store, model)
+                    out.dropped = list(made.dropped)
+                    out.cards_new = len(made.created)
+                    say(f"cards: {len(made.created)} new, {made.duplicates} already suggested")
+            except LocalLLMError as e:
+                out.status, out.error, out.failed_step = "model-down", str(e), True
+                kept.setdefault("problems", {})[name] = "the local model is unavailable"
+            except EgressRefused as e:
+                out.status, out.error, out.failed_step = "failed", str(e), True
+                kept.setdefault("problems", {})[name] = "the cloud step was refused"
+            except CloudError as e:
+                out.status, out.error, out.failed_step = "failed", str(e), True
+                kept.setdefault("problems", {})[name] = "the cloud model failed"
+            if out.failed_step:
+                say(f"stopped: {kept['problems'][name]}")
+                return out
+        return out
+    except KeyboardInterrupt:
+        out.status = "stopped"
+        say("stopped by you")
+        raise
+    except Exception as e:
+        out.status = "failed"
+        kept.setdefault("problems", {})["run"] = f"an unexpected error ({type(e).__name__})"
+        say("stopped: an unexpected error (see the log)")
+        raise
+    finally:
+        if out.ingest is None and "result" in partial:
+            # Stopped mid-ingest: keep what it had read and the problems it had met.
+            base = record(partial["result"])
+            problems = {**base.get("problems", {}), **kept.get("problems", {})}
+            kept = {**base, **kept, "problems": problems}
+        kept.setdefault("problems", {})
+        if out.status in ("failed", "model-down", "stopped"):
+            # Why it stopped, ahead of whatever sources said along the way.
+            fallback = {"stopped": "stopped by you",
+                        "model-down": "the local model is unavailable"}.get(out.status,
+                                                                             out.status)
+            kept["reason"] = next((kept["problems"][k] for k in ("run", "model", "cards", "kb")
+                                   if k in kept["problems"]), fallback)
+        store.finish_run(run_id, out.status, {**kept, "errors": len(kept["problems"]),
+                                              "summary": out.lines})
 
 
 SOURCE_LABELS = {"files": "files", "notes": "Apple Notes", "imessage": "iMessage",
