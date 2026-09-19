@@ -517,3 +517,68 @@ def test_hearth_run_shows_the_cause_and_prints_as_it_goes(hearth_home, monkeypat
     assert "Read 1 new item(s)" in order[0]        # printed before the next step began
     err = capsys.readouterr().err
     assert "stopped: the cloud model failed" in err and "anthropic: HTTP 401" in err
+
+
+# --- from the verification round ----------------------------------------------------------
+
+def test_hearth_status_publishes_under_the_status_lock(hearth_home, monkeypatch):
+    """It snapshots while holding status.lock (publish), never writes a view taken before."""
+    monkeypatch.setattr(scheduler, "status", lambda *a, **k: {"installed": False})
+
+    def old_way(*a, **k):
+        raise AssertionError("write() of a snapshot taken outside the lock")
+    monkeypatch.setattr(status, "write", old_way)
+    assert cli.main(["status"]) == 0
+    assert published()["run"]["active"] is None
+
+
+def test_a_terminal_that_goes_away_does_not_stop_the_run(store, cfg):
+    def gone(line):
+        raise BrokenPipeError(32, "Broken pipe")
+    out = full(store, cfg, FakeModel(keep()), steps=("ingest", "kb"), on_line=gone)
+    [row] = runs(store)
+    assert out.status == "ok" and row["status"] == "ok" and out.notes_written is not None
+
+
+def test_a_crash_is_the_reason_not_a_source_problem(store, cfg):
+    blocked = ListSource("notes", [], error=__import__("hearth").sources.SourceUnavailable(
+        "needs Full Disk Access"))
+    src = {"notes": blocked, "files": ListSource("files", [mk("a"), mk("b")])}
+    with pytest.raises(RuntimeError):
+        full(store, cfg, StopsOnSecond(RuntimeError("boom")), src, origin="nightly")
+    last = status.snapshot(cfg, store)["run"]["last"]
+    assert last["reason"] == "an unexpected error (RuntimeError)"
+
+
+def test_a_model_down_mid_run_gives_that_as_the_reason(store, cfg):
+    full(store, cfg, FakeModel(LocalLLMError("Ollama unreachable at x")))
+    assert status.snapshot(cfg, store)["run"]["last"]["reason"] == "the local model is unavailable"
+
+
+def test_an_interrupted_run_stays_news_after_a_skip_and_hides_nothing(store, cfg):
+    full(store, cfg, FakeModel(keep()), origin="nightly", precheck=lambda: "Ollama unreachable")
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    store.start_run(origin="nightly", pid=dead.pid)            # killed mid-run
+    store.record_run("nightly", "skipped", {"reason": "on battery"})
+    snap = status.snapshot(cfg, store)
+    ids = [w["id"] for w in status.assess(snap, True, time.time())]
+    assert "interrupted" in ids and "model-down" in ids
+    full(store, cfg, FakeModel(keep()), origin="nightly")      # a run gets through
+    snap = status.snapshot(cfg, store)
+    assert snap["run"]["interrupted"] == 0
+    assert "model-down" not in [w["id"] for w in snap["attention"]]
+
+
+def test_doctor_survives_odd_data_and_status_explains_a_broken_database(hearth_home, cfg,
+                                                                        capsys):
+    with Store() as s:
+        run_id = s.start_run(origin="nightly")
+        s.finish_run(run_id, "ok", {})
+        s.conn.execute("UPDATE runs SET finished_at='yesterday'")
+        s.conn.commit()
+    check = doctor.check_nightly(cfg, live={"installed": True, "loaded": True})
+    assert check.status == doctor.WARN
+    config.db_path().write_bytes(os.urandom(4096))
+    assert cli.main(["status"]) == 1
+    assert "can't be read" in capsys.readouterr().err

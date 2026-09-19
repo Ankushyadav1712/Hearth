@@ -254,9 +254,17 @@ def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress,
     kept: dict = {}
     partial: dict = {}
 
+    printing = [True]
+
     def say(line: str) -> None:
         out.lines.append(line)
-        on_line(line)
+        if printing[0]:
+            try:
+                on_line(line)
+            except (BrokenPipeError, OSError):
+                # The terminal went away (`hearth run | head -1`) or the log is full: the
+                # run carries on and is recorded by what it did, not by what could be shown.
+                printing[0] = False
 
     status.refresh(cfg, store)
     try:
@@ -329,6 +337,13 @@ def _full_run(cfg, store, model, origin, steps, precheck, step, ingest_progress,
             problems = {**base.get("problems", {}), **kept.get("problems", {})}
             kept = {**base, **kept, "problems": problems}
         kept.setdefault("problems", {})
+        if out.status in ("failed", "model-down", "stopped"):
+            # Why it stopped, ahead of whatever sources said along the way.
+            fallback = {"stopped": "stopped by you",
+                        "model-down": "the local model is unavailable"}.get(out.status,
+                                                                             out.status)
+            kept["reason"] = next((kept["problems"][k] for k in ("run", "model", "cards", "kb")
+                                   if k in kept["problems"]), fallback)
         store.finish_run(run_id, out.status, {**kept, "errors": len(kept["problems"]),
                                               "summary": out.lines})
 

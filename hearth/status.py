@@ -99,10 +99,12 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
     nightly = store.last_run(origin="nightly")
     success = store.last_run(statuses=SUCCESS)
     before_f1 = store.last_run(origin="")
-    # What the last runs that actually ran found: a skipped night checks nothing, so it must
-    # not hide a model that's down or a source the nightly job couldn't read.
-    last_real = store.last_run(exclude=("skipped",))
-    nightly_real = store.last_run(origin="nightly", exclude=("skipped",))
+    # What the last runs that actually ran found: a skipped night checks nothing, and an
+    # interrupted run may not have got as far, so neither hides a model that's down or a
+    # source the nightly job couldn't read.
+    last_real = store.last_run(exclude=("skipped", "interrupted"))
+    nightly_real = store.last_run(origin="nightly", exclude=("skipped", "interrupted"))
+    last_attempt = store.last_run(exclude=("skipped",))
     # The nightly job's clock starts from its last attempt, or (just after upgrading, or after
     # installing the job) from the newest run recorded before runs had an origin, or the plist.
     bases = [x for x in ((nightly or {}).get("started_at"),
@@ -111,6 +113,10 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
     active_pid = (active or {}).get("pid")
     stale = [r for r in store.running_runs()
              if not r.get("pid") or (r["pid"] != active_pid and not _alive(r["pid"]))]
+    # And the newest attempt, if it was interrupted (marked so by a later skip or run): news
+    # until a run gets through.
+    if last_attempt and last_attempt.get("status") == "interrupted":
+        stale.append(last_attempt)
 
     attention = []
     last_view = _run_view(last)

@@ -454,6 +454,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     model = OllamaClient(cfg.local)
     say(f"{started}  starting ({cfg.local.model})")
+    sys.stdout.flush()
     steps = [name for name, skip in (("ingest", args.skip_ingest), ("kb", args.skip_kb),
                                      ("cards", args.skip_cards)) if not skip]
     def line(text: str) -> None:
@@ -485,10 +486,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     """Is Hearth running? The last runs, the nightly job and what needs attention."""
     from . import scheduler, status
 
+    import sqlite3
+
     cfg = config.load()
-    with Store() as store:
-        snap = status.snapshot(cfg, store)
-        status.write(snap)
+    try:
+        with Store() as store:
+            snap = status.publish(cfg, store)
+    except (sqlite3.Error, RuntimeError, OSError) as e:
+        print(f"Hearth's database ({config.db_path()}) can't be read: {e}", file=sys.stderr)
+        print("It may be from a newer Hearth, damaged, or busy with another process.",
+              file=sys.stderr)
+        return 1
     live = scheduler.status()
     job_loaded = live["loaded"] if live["installed"] else None
     log = scheduler.log_path()

@@ -225,8 +225,11 @@ def check_nightly(cfg: config.Config, store=None, live: dict | None = None,
             success, nightly = _read_runs()
         except (sqlite3.Error, OSError) as e:
             return Check("Nightly run", FAIL, f"state.db can't be read ({type(e).__name__})",
-                         "Run `hearth status` for details.")
+                         f"Check {config.db_path()}: it may be from a newer Hearth, damaged, "
+                         "or busy with another process.")
     when = (success or {}).get("finished_at")
+    if not isinstance(when, (int, float)):
+        when = None                          # odd data in the database: treat as no run
     if when is None or now - when > status.OVERDUE:
         why = status._run_view(nightly) or {}
         reason = why.get("reason") or why.get("status")
