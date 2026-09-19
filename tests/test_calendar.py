@@ -536,6 +536,54 @@ def test_a_uid_shared_with_a_live_event_is_not_gone(tmp_path, now):
     assert gone(db, now) == ["same#2"]
 
 
+def test_a_cancelled_occurrence_shown_on_its_own_is_gone(tmp_path, now):
+    """An invitation to one occurrence of someone else's series (its master is a placeholder),
+    or a moved occurrence of a hidden series, is its own item; cancelling it makes it gone."""
+    moved_from, invited_for = local(2026, 10, 5, 10), local(2026, 10, 7, 15)
+    rows = [
+        timed(1, local(2026, 1, 5, 10), uid="M", recurring=1, hidden=1),
+        timed(2, local(2026, 10, 6, 15), summary="Moved", uid="M", orig=1,
+              orig_date=apple(moved_from), status=3),
+        timed(3, invited_for, summary="Invited once", uid="P", orig=4,
+              orig_date=apple(invited_for), status=3),
+        timed(4, invited_for, uid="P", recurring=1, phantom=1),
+        timed(5, now + DAY, summary="Series", uid="S", recurring=1),
+        timed(6, now + 2 * DAY, summary="One moved", uid="S", orig=5, orig_date=apple(now),
+              status=3),                                 # its series is still read: not gone
+    ]
+    db = make_calendar(tmp_path / "c.db", rows)
+    assert gone(db, now) == sorted([f"M:{int(apple(moved_from))}",
+                                    f"P:{int(apple(invited_for))}"])
+
+
+def test_events_without_a_uid_are_never_reported_gone(tmp_path, now):
+    """Their key is the row number, which a resync can hand to another event."""
+    db = make_calendar(tmp_path / "c.db", [timed(1, now + DAY, uid="", status=3)])
+    assert gone(db, now) == []
+
+
+def test_a_shared_uid_is_remembered_so_a_missing_live_copy_is_never_forgotten(tmp_path, now):
+    """The reviewer's case: the user's event and a subscribed copy share a UID. One night the
+    user's account is resyncing and its copy is missing: the subscribed copy would then take
+    over the bare key and the live event would be removed. The shared UID is remembered."""
+    from hearth.store import Store
+    from test_triage import FakeModel, keep
+    live = timed(1, now - 25 * DAY, summary="Planning", uid="same")
+    copy = timed(2, now - 25 * DAY, summary="Planning (feed)", uid="same", calendar=2)
+    db = make_calendar(tmp_path / "c.db", [live, copy], calendars=HOLIDAYS, stores=[{"id": 1}])
+    with Store() as store:
+        first = run_calendar(store, db, now, model=FakeModel(keep()))
+        assert [i["source_key"] for i in store.kept_items()] == ["same"]
+        assert "same" in store.get_pointer("calendar") and first.counters["calendar.forgotten"] == 0
+        db.unlink()
+        make_calendar(db, [copy], calendars=HOLIDAYS, stores=[{"id": 1}])   # live copy missing
+        second = run_calendar(store, db, now + DAY)
+        assert [i["source_key"] for i in store.kept_items()] == ["same"]
+        assert second.counters["calendar.forgotten"] == 0
+    # Without the memory (a first run on such a night) the bare key would be reported:
+    assert gone(db, now + DAY) == ["same"]
+
+
 def run_calendar(store, db, now, include_subscribed=False, model=None):
     from hearth import pipeline
     from test_triage import FakeModel

@@ -17,6 +17,7 @@ the 20th wherever the user is. The cache stores floating times already turned in
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import time
@@ -43,6 +44,7 @@ FLOATING = "_float"        # the time zone of floating (all-day) events
 FREQUENCIES = {1: ("daily", "day"), 2: ("weekly", "week"), 3: ("monthly", "month"),
                4: ("yearly", "year")}
 MAX_EVENTS = 1000          # items per run, nearest to now first
+MAX_SHARED = 5000          # UIDs remembered as shared by more than one event (see gone_keys)
 MAX_PEOPLE = 20
 NOTES_CHARS = 2000
 CHUNK = 500                # ids per "IN (...)" query, well under SQLite's variable limit
@@ -191,18 +193,23 @@ class CalendarSource(Source):
     def read(self, cursor: str | None) -> Batch:
         now = time.time() if self._now is None else self._now
         lo, hi = now - self.days * DAY, now + self.days_ahead * DAY
+        shared = _shared_from(cursor)
         with open_copy(self.path) as conn:
             try:
                 reader = _Reader(conn, lo, hi, self.include_subscribed)
                 items = reader.items(self.name, now)
-                gone = reader.gone_keys()
+                shared |= set(reader._uid_owners())
+                gone = reader.gone_keys(shared)
             except sqlite3.DatabaseError as e:
                 raise SourceUnavailable("unsupported Calendar database",
                                         type(e).__name__) from e
         if len(items) > MAX_EVENTS:
             items = sorted(items, key=lambda i: abs(i.ts - now))[:MAX_EVENTS]
         present = {i.key for i in items}
-        return Batch(sorted(items, key=lambda i: (i.ts, i.key)), None,
+        # The cursor carries no position (every read is complete); it remembers which UIDs
+        # have been shared by more than one event, for gone_keys.
+        cursor_out = json.dumps({"shared": sorted(shared)[:MAX_SHARED]}) if shared else cursor
+        return Batch(sorted(items, key=lambda i: (i.ts, i.key)), cursor_out,
                      gone=sorted(k for k in gone if k not in present))
 
 
@@ -414,11 +421,18 @@ class _Reader:
                 continue                     # one corrupt event must not hide the others
         return items
 
-    def gone_keys(self) -> set[str]:
+    def gone_keys(self, shared: set[str] = frozenset()) -> set[str]:
         """Keys of events Calendar itself says are gone, at any date: cancelled ones, and those
-        in subscribed calendars when those are skipped. (An event deleted outright leaves no
-        row to say so; it stays in Hearth until its date passes, which is safer than guessing
-        from what a read didn't return.)"""
+        in subscribed calendars when those are skipped. An event deleted outright leaves no row
+        to say so and simply stays in Hearth, which is safer than guessing from what a read
+        didn't return.
+
+        A key is only reported when it can't belong to another event. Events without a UID
+        (keyed by row number, which a resync can reuse) are never reported. A UID ever shared
+        by more than one event (`shared`, remembered across runs) is never reported bare: the
+        live copy may be missing tonight (an account resyncing), and then the cancelled or
+        subscribed copy would take over its bare key.
+        """
         item, cal, store = (self.cols[t] for t in ("CalendarItem", "Calendar", "Store"))
         reasons, joins = [], []
         if "status" in item:
@@ -432,16 +446,42 @@ class _Reader:
                 reasons.append(f"COALESCE(s.type, -1) = {SUBSCRIBED_STORE}")
         if not reasons:
             return set()
-        uid = self._col("CalendarItem", "i", "unique_identifier")
-        top = "COALESCE(i.orig_item_id, 0) = 0" if "orig_item_id" in item else "1"
+        if "unique_identifier" not in item:
+            return set()
         owners = self._uid_owners()
         keys = set()
+
+        def report(row, key: str) -> None:
+            uid = str(row["uid"] or "").strip()
+            owner = owners.get(uid)
+            if owner is not None and owner != row["id"]:
+                keys.add(f"{key}#{row['id']}")
+            elif uid not in shared:
+                keys.add(key)
+
+        where = f"TRIM(COALESCE(i.unique_identifier, '')) != '' AND ({' OR '.join(reasons)})"
+        top = "COALESCE(i.orig_item_id, 0) = 0" if "orig_item_id" in item else "1"
         for row in self.conn.execute(
-                f"SELECT i.ROWID AS id, {uid} AS uid FROM CalendarItem i {' '.join(joins)} "
-                f"WHERE {top} AND ({' OR '.join(reasons)})"):
-            key = str(row["uid"] or "").strip() or str(row["id"])
-            owner = owners.get(str(row["uid"] or "").strip())
-            keys.add(f"{key}#{row['id']}" if owner is not None and owner != row["id"] else key)
+                f"SELECT i.ROWID AS id, i.unique_identifier AS uid FROM CalendarItem i "
+                f"{' '.join(joins)} WHERE {top} AND {where}"):
+            report(row, str(row["uid"]).strip())
+
+        # A moved or single-instance occurrence shown on its own (its series is a placeholder,
+        # hidden, cancelled or missing) is keyed "uid:original date" by items().
+        if {"orig_item_id", "orig_date"} <= item:
+            m = lambda name: self._col("CalendarItem", "m", name)  # noqa: E731
+            unreadable = (f"m.ROWID IS NULL OR COALESCE({m('phantom_master')}, 0) = 1 OR "
+                          f"COALESCE({m('hidden')}, 0) = 1 OR COALESCE({m('status')}, 0) = "
+                          f"{CANCELLED}")
+            for row in self.conn.execute(
+                    f"SELECT i.ROWID AS id, i.unique_identifier AS uid, i.orig_date AS od "
+                    f"FROM CalendarItem i {' '.join(joins)} "
+                    f"LEFT JOIN CalendarItem m ON m.ROWID = i.orig_item_id "
+                    f"WHERE COALESCE(i.orig_item_id, 0) != 0 AND {where} AND ({unreadable})"):
+                try:
+                    report(row, f"{str(row['uid']).strip()}:{int(row['od'])}")
+                except (TypeError, ValueError, OverflowError):
+                    continue                 # no usable original date: its key isn't stable
         return keys
 
     def _uid_owners(self) -> dict[str, int]:
@@ -454,6 +494,16 @@ class _Reader:
             f"SELECT TRIM(unique_identifier), MIN(ROWID) FROM CalendarItem "
             f"WHERE unique_identifier IS NOT NULL AND TRIM(unique_identifier) != '' {top} "
             f"GROUP BY TRIM(unique_identifier) HAVING COUNT(*) > 1")}
+
+
+def _shared_from(cursor: str | None) -> set[str]:
+    """The UIDs a previous read remembered as shared (see gone_keys)."""
+    try:
+        data = json.loads(cursor or "{}")
+        shared = data.get("shared", []) if isinstance(data, dict) else []
+        return {u for u in shared if isinstance(u, str) and u}
+    except (ValueError, TypeError):
+        return set()
 
 
 def _chunks(ids: list[int]):
