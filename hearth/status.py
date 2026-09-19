@@ -153,12 +153,12 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
             "interrupted_at": max((r["started_at"] for r in stale), default=None),
         },
         "attention": attention,
-        "cards": _cards(cfg, store),      # before the counts: listing marks expired cards
-        "counts": store.counts(),
+        "cards": _cards(cfg, store, now),   # listing marks expired cards: same clock as counts
+        "counts": store.counts(now),
     }
 
 
-def _cards(cfg: config.Config, store: Store) -> list[dict]:
+def _cards(cfg: config.Config, store: Store, now: float | None = None) -> list[dict]:
     """The newest waiting cards as the menu bar shows them: cleaned text, what will happen,
     where a link really goes, and the digest the user confirms."""
     from . import actions, cards
@@ -166,7 +166,7 @@ def _cards(cfg: config.Config, store: Store) -> list[dict]:
 
     runner = actions.Runner.from_config(cfg)
     out = []
-    for card in store.list_cards("pending")[:MAX_CARDS]:
+    for card in store.list_cards("pending", now=now)[:MAX_CARDS]:
         try:
             name, params = card["action_type"], card["params"]
             preview = [line.partition(": ") for line in actions.preview(name, params)]

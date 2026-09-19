@@ -176,9 +176,13 @@ def test_two_fires_at_once_run_the_action_once(store, tmp_path, monkeypatch):
     barrier = threading.Barrier(4, timeout=5)
     real_get = Store.get_card
 
+    first_look = threading.local()
+
     def get_card(self, cid):
         card = real_get(self, cid)
-        if threading.current_thread() is not threading.main_thread():
+        if (threading.current_thread() is not threading.main_thread()
+                and not getattr(first_look, "done", False)):
+            first_look.done = True
             barrier.wait()
         return card
     monkeypatch.setattr(Store, "get_card", get_card)
@@ -463,3 +467,113 @@ def test_dates_use_plain_digits_and_show_the_time_they_run_at():
     assert actions.validate("create_calendar_event", p)["start"] == "2026-10-05 09:00"
     assert "2026-10-05 09:00" in actions.consequence("create_calendar_event", p)
     assert "Starts: 2026-10-05 09:00" in actions.preview("create_calendar_event", p)
+
+
+# --- from the verification round ----------------------------------------------------------
+
+@pytest.mark.parametrize("hidden", [
+    "".join(chr(0xE0000 + i) for i in (0, 2, 3, 0x1F)),                   # unassigned tags
+    "".join(chr(0xE0080 + ord(c)) for c in "hidden"), "\U000e01f0", "⁥", "￰",
+    "‌‍‌‍‌",                                        # joiner bits
+])
+def test_unassigned_and_joiner_tricks_are_removed(hidden):
+    assert actions.clean_text(f"See{hidden} you") == "See you"
+
+
+def test_joiners_that_do_a_job_are_kept():
+    family = "\U0001F468‍\U0001F469"
+    assert actions.clean_text(family) == family
+    assert actions.clean_text("नमस्‍ते") == "नमस्‍ते"
+    assert actions.clean_text("a ‍ b") == "a  b"                     # next to spaces
+
+
+def test_selectors_cannot_hide_after_spaces_or_repeat():
+    assert actions.clean_text("　️") == "　"
+    assert actions.clean_text("ᠠ᠋᠋") == "ᠠ᠋"
+
+
+@pytest.mark.parametrize("url, shown", [
+    ("https://faß.de/", "https://xn--fa-hia.de/"),                 # not fass.de
+    ("https://βόλος.com/", "https://xn--nxasmm1c.com/"),           # final sigma kept
+    ("https://１２７．０．０．１/", "https://127.0.0.1/"),            # shown as what it is
+    ("https://1️.2.3.4/", "https://1.2.3.4/"),
+    ("https://example.com./x", "https://example.com./x"),
+])
+def test_hosts_are_mapped_the_way_browsers_map_them(url, shown):
+    once = actions.validate("open_url", {"url": url})["url"]
+    assert once == shown
+    assert actions.validate("open_url", {"url": once})["url"] == once     # stable
+
+
+@pytest.mark.parametrize("url", ["https://０ｘ7f.1/", "https://ex％41mple.com/"])
+def test_full_width_tricks_in_hosts_are_refused(url):
+    with pytest.raises(actions.ActionError):
+        actions.validate("open_url", {"url": url})
+
+
+def test_a_link_that_cannot_run_says_so():
+    assert actions.consequence("open_url", {"url": "https://0x7f.1/"}).startswith(
+        "Can't run as it is")
+
+
+@pytest.mark.parametrize("date", ["2026-02-31", "2026-02-29", "0000-01-01"])
+def test_impossible_dates_are_refused(date):
+    with pytest.raises(actions.ActionError, match="not a real date"):
+        actions.validate("create_reminder", {"title": "x", "due": date})
+
+
+def test_a_leap_day_is_fine_and_scripts_set_the_day_before_the_month():
+    assert actions.validate("create_reminder", {"title": "x", "due": "2028-02-29"})["due"] == \
+        "2028-02-29 09:00"
+    for script in (actions.REMINDER_SCRIPT, actions.EVENT_SCRIPT):
+        assert script.index("set day of") < script.index("set month of")
+
+
+def test_model_titles_and_reasons_are_cleaned_before_they_are_stored():
+    items = [{"source": "files", "id": 1}]
+    raw = json.dumps({"cards": [
+        {"title": "Pay\ud83d rent‮", "why": "Due​ soon", "sources": [1],
+         "action": {"type": "create_note", "params": {"title": "N", "body": "B"}}},
+        {"title": "Bad\U000e0041", "why": "w", "sources": [1],
+         "action": {"type": "open_url", "params": {"url": "http://x"}}}]})
+    [proposal], dropped = cards.parse(raw, items)
+    assert proposal.title == "Pay rent" and proposal.why == "Due soon"
+    assert dropped and "\U000e0041" not in dropped[0]
+
+
+def test_an_edit_racing_another_edit_is_refused(store, monkeypatch):
+    card_id = seed(store)
+    real = store.update_card_params
+
+    def other_writer_first(cid, params, expected=None):
+        real(cid, {"title": "Changed meanwhile", "body": "B"})             # lands in between
+        return real(cid, params, expected=expected)
+    monkeypatch.setattr(store, "update_card_params", other_writer_first)
+    with pytest.raises(cards.Changed):
+        cards.edit(store, card_id, {"title": "Mine"})
+    assert store.get_card(card_id)["params"]["title"] == "Changed meanwhile"
+
+
+def test_a_fire_racing_an_edit_runs_nothing(store, tmp_path, monkeypatch):
+    card_id = seed(store)
+    shown = cards.confirm_digest(store.get_card(card_id))
+    real = store.claim_card
+
+    def edited_first(cid, params=None):
+        store.update_card_params(cid, {"title": "Changed", "body": "B"})
+        return real(cid, params)
+    monkeypatch.setattr(store, "claim_card", edited_first)
+    runner = Counting(tmp_path)
+    with pytest.raises(cards.Changed):
+        cards.fire(store, card_id, runner, expect=shown)
+    assert runner.calls == 0 and store.get_card(card_id)["status"] == "pending"
+
+
+def test_patch_returns_the_confirmation_of_what_it_wrote(store, cfg):
+    card_id = seed(store)
+    client = web(cfg)
+    shown = client.get("/api/cards").json()[0]["confirm"]
+    res = client.patch(f"/api/cards/{card_id}", params={"expect": shown},
+                       json={"title": "Mine"}).json()
+    assert res["confirm"] == cards.confirm_digest(store.get_card(card_id),
+                                                  actions.Runner.from_config(cfg))

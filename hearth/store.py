@@ -406,8 +406,8 @@ class Store:
         row = self.conn.execute("SELECT * FROM cards WHERE id=?", (card_id,)).fetchone()
         return _card(row) if row else None
 
-    def list_cards(self, status: str | None = "pending") -> list[dict]:
-        now = time.time()
+    def list_cards(self, status: str | None = "pending", now: float | None = None) -> list[dict]:
+        now = time.time() if now is None else now
         with self.tx():
             self.conn.execute(
                 "UPDATE cards SET status='expired' "
@@ -429,13 +429,17 @@ class Store:
                 (status, result, card_id),
             )
 
-    def claim_card(self, card_id: int) -> bool:
+    def claim_card(self, card_id: int, params: dict | None = None) -> bool:
         """Take a pending card for firing. Exactly one caller can win: the menu, the dashboard
-        and the CLI firing the same card at once run it once."""
+        and the CLI firing the same card at once run it once. With `params`, only if the card
+        still holds exactly those (the ones that were checked and will run)."""
+        sql = "UPDATE cards SET status='approved', claimed_at=? WHERE id=? AND status='pending'"
+        args: list = [time.time(), card_id]
+        if params is not None:
+            sql += " AND params=?"
+            args.append(json.dumps(params))
         with self.tx():
-            cur = self.conn.execute(
-                "UPDATE cards SET status='approved', claimed_at=? WHERE id=? AND status='pending'",
-                (time.time(), card_id))
+            cur = self.conn.execute(sql, args)
         return cur.rowcount == 1
 
     def finish_card(self, card_id: int, status: str, result: str) -> None:
@@ -456,12 +460,18 @@ class Store:
                 (card_id, time.time() - stuck_after))
         return cur.rowcount == 1
 
-    def update_card_params(self, card_id: int, params: dict) -> None:
+    def update_card_params(self, card_id: int, params: dict,
+                           expected: dict | None = None) -> bool:
+        """Replace a pending card's parameters; with `expected`, only if it still holds those
+        (compare-and-swap: an edit never lands on a card someone else changed meanwhile)."""
+        sql, args = "UPDATE cards SET params=? WHERE id=? AND status='pending'", [
+            json.dumps(params), card_id]
+        if expected is not None:
+            sql += " AND params=?"
+            args.append(json.dumps(expected))
         with self.tx():
-            self.conn.execute(
-                "UPDATE cards SET params=? WHERE id=? AND status='pending'",
-                (json.dumps(params), card_id),
-            )
+            cur = self.conn.execute(sql, args)
+        return cur.rowcount == 1
 
     # --- logs -----------------------------------------------------------------------------
 
@@ -549,9 +559,9 @@ class Store:
         return [dict(r) for r in self.conn.execute(
             "SELECT * FROM runs WHERE status='running' ORDER BY id")]
 
-    def counts(self) -> dict[str, int]:
+    def counts(self, now: float | None = None) -> dict[str, int]:
         one = lambda sql: self.conn.execute(sql).fetchone()[0]  # noqa: E731
-        now = time.time()
+        now = time.time() if now is None else now
         waiting = self.conn.execute(
             "SELECT COUNT(*) FROM cards WHERE status='pending' "
             "AND (expires_at IS NULL OR expires_at >= ?)", (now,)).fetchone()[0]

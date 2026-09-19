@@ -159,9 +159,9 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
                                 status_code=409)
         except (actions.ActionError, cards.NotFireable) as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-        card = s.get_card(card_id)
+        written = {**s.get_card(card_id), "params": params}      # what this edit wrote
         return {"ok": True, "params": params,
-                "confirm": cards.confirm_digest(card, actions.Runner.from_config(cfg))}
+                "confirm": cards.confirm_digest(written, actions.Runner.from_config(cfg))}
 
     @app.get("/api/notes")
     def api_notes(_=api):

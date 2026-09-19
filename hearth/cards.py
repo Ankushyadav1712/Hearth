@@ -149,8 +149,8 @@ def parse(raw: str, items: list[dict]) -> tuple[list[Proposal], list[str]]:
     out: list[Proposal] = []
     for card in raw_cards[: MAX_CARDS * 2]:
         try:
-            title = str(card["title"]).strip()[:120]
-            why = str(card["why"]).strip()[:300]
+            title = actions.clean_text(str(card["title"])).strip()[:120]
+            why = actions.clean_text(str(card["why"])).strip()[:300]
             action = card["action"]
             action_type = action["type"]
             params = action["params"]
@@ -167,7 +167,7 @@ def parse(raw: str, items: list[dict]) -> tuple[list[Proposal], list[str]]:
         try:
             clean = actions.validate(action_type, params)
         except actions.ActionError as e:
-            dropped.append(f"{title}: {e}")
+            dropped.append(actions.clean_text(f"{title}: {e}"))
             continue
         out.append(Proposal(
             title=inline(title),
@@ -294,7 +294,11 @@ def fire(store: Store, card_id: int, runner: actions.Runner | None = None, *,
             result = actions.run(card["action_type"], card["params"], runner)
             store.log_audit(card_id, card["action_type"], card["params"], f"dry run: {result}")
             return result
-        if not store.claim_card(card_id):
+        if not store.claim_card(card_id, card["params"]):
+            # Taken by another fire, or edited since it was checked: nothing runs.
+            fresh = store.get_card(card_id)
+            if fresh is not None and fresh["status"] == "pending":
+                raise Changed("this card changed since you looked at it; look again")
             raise NotFireable(f"card {card_id} is already being run")
         try:
             result = actions.run(card["action_type"], card["params"], runner)
@@ -322,7 +326,8 @@ def dismiss(store: Store, card_id: int) -> None:
         card = store.get_card(card_id)
         if card is None:
             raise NotFireable(f"no card {card_id}")
-        raise NotFireable(f"card {card_id} is {card['status']}, not pending")
+        raise NotFireable(f"card {card_id} is {card['status']}; only a waiting, failed or "
+                          "expired card can be dismissed")
     finally:
         status.refresh(None, store)
 
@@ -349,7 +354,8 @@ def edit(store: Store, card_id: int, changes: dict[str, str], *,
             else:
                 params[key] = value
         clean = actions.validate(card["action_type"], params)
-        store.update_card_params(card_id, clean)
+        if not store.update_card_params(card_id, clean, expected=card["params"]):
+            raise Changed("this card changed since you looked at it; look again")
         return clean
     finally:
         status.refresh(None, store)

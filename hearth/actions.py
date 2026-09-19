@@ -15,6 +15,7 @@ Design rules, all enforced here rather than in a prompt:
 
 from __future__ import annotations
 
+import datetime
 import ipaddress
 import re
 import subprocess
@@ -24,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+
+import idna
 
 from . import config
 
@@ -57,11 +60,17 @@ class Field:
 #   - controls (C0 and C1, newlines kept), line/paragraph separators, surrogates, private use;
 #   - characters that look like nothing: Hangul fillers, the blank Braille pattern, the
 #     combining grapheme joiner, Khmer inherent vowels;
-#   - variation selectors that don't directly follow a visible character (runs of them can
-#     carry hidden data), and the supplementary selectors VS17-VS256 entirely.
-_KEEP_FORMAT = frozenset("\u200c\u200d")
+#   - code points with no character assigned yet (they render as nothing), and the whole
+#     U+E0000-E0FFF block (tags, the supplementary variation selectors and the unassigned
+#     code points between them);
+#   - a variation selector that doesn't directly follow a symbol, digit or ideograph (runs of
+#     them can carry hidden data), and likewise Mongolian variant selectors;
+#   - a joiner (U+200C, U+200D) that isn't between two visible characters: runs of them are
+#     invisible bits.
+_JOINERS = frozenset("\u200c\u200d")
 _BLANK = frozenset("\u115f\u1160\u3164\uffa0\u2800\u034f\u17b4\u17b5")
-_DROP_CATEGORIES = frozenset({"Cf", "Cc", "Cs", "Co", "Zl", "Zp"})
+_DROP_CATEGORIES = frozenset({"Cf", "Cc", "Cs", "Co", "Cn", "Zl", "Zp"})
+_MONGOLIAN_FVS = frozenset("\u180b\u180c\u180d\u180f")
 
 
 def _selector(c: str) -> bool:
@@ -75,20 +84,31 @@ def clean_text(value: str) -> str:
         if c == "\n":
             out.append(c)
             continue
-        if c in _BLANK or "\U000e0100" <= c <= "\U000e01ef":
+        if c in _BLANK or "\U000e0000" <= c <= "\U000e0fff":
             continue
-        if unicodedata.category(c) in _DROP_CATEGORIES and c not in _KEEP_FORMAT:
+        if unicodedata.category(c) in _DROP_CATEGORIES and c not in _JOINERS:
             continue
         if _selector(c) and not (out and _takes_selector(out[-1])):
             continue
+        if c in _MONGOLIAN_FVS and not (out and "\u1820" <= out[-1] <= "\u18aa"):
+            continue
         out.append(c)
-    return "".join(out)
+    # A joiner stays only between two visible characters, one at a time.
+    return "".join(c for i, c in enumerate(out)
+                   if c not in _JOINERS or (0 < i < len(out) - 1 and _visible(out[i - 1])
+                                            and _visible(out[i + 1])))
+
+
+def _visible(c: str) -> bool:
+    return not c.isspace() and c not in _JOINERS
 
 
 def _takes_selector(c: str) -> bool:
     """Can a variation selector follow this character and mean something? Symbols and emoji
     (❤️), digits and # * (keycaps like 1️⃣), CJK ideographs. Not letters, spaces or another
     selector, where it would only be hidden data."""
+    if c.isspace():
+        return False
     return (unicodedata.category(c)[0] == "S" or c.isdigit() or c in "#*"
             or "\u2e80" <= c <= "\u9fff" or "\U00020000" <= c <= "\U0003134f")
 
@@ -116,11 +136,11 @@ def parse_datetime(value: str) -> tuple[int, int, int, int, int]:
     y, mo, d = int(m[1]), int(m[2]), int(m[3])
     hh, mm = int(m[4] or 9), int(m[5] or 0)
     try:
-        time.struct_time((y, mo, d, hh, mm, 0, 0, 1, -1))
-        if not (1 <= mo <= 12 and 1 <= d <= 31 and hh < 24 and mm < 60):
-            raise ValueError
+        datetime.datetime(y, mo, d, hh, mm)     # the 31st of February isn't a real date
     except ValueError as e:
         raise ActionError("not a real date") from e
+    if y < 2000:
+        raise ActionError("not a real date")
     return y, mo, d, hh, mm
 
 
@@ -191,24 +211,30 @@ def _ascii_host(url: str) -> str:
 
 def _plain_host(host: str) -> str:
     """The host as a browser resolves it: a name in lower-case punycode, a dotted IPv4 address
-    or a bracketed IPv6 one. Other number forms (2130706433, 0x7f.1, 010.0.0.1) are refused:
-    browsers read them as addresses that look nothing like what is written."""
+    or a bracketed IPv6 one. Names are mapped the way browsers map them (UTS #46, the current
+    IDNA rules: faß.de stays xn--fa-hia.de, it doesn't become fass.de), and only then checked,
+    so full-width or other variant characters can't turn into something else later. Other
+    number forms (2130706433, 0x7f.1, 010.0.0.1) are refused: browsers read them as addresses
+    that look nothing like what is written."""
     if ":" in host:
         try:
             return f"[{ipaddress.IPv6Address(host).compressed}]"
         except ValueError:
             raise ActionError("the link's host isn't a valid address") from None
-    last = host.rstrip(".").rsplit(".", 1)[-1]
-    if last.isdigit() or last.lower().startswith("0x"):
+    try:
+        mapped = idna.encode(host.rstrip("."), uts46=True, std3_rules=True,
+                             transitional=False).decode("ascii").lower()
+    except (idna.IDNAError, UnicodeError, ValueError):
+        raise ActionError("the link's host isn't a valid name") from None
+    if not mapped or "%" in mapped:
+        raise ActionError("the link's host isn't a valid name")
+    last = mapped.rsplit(".", 1)[-1]
+    if last.isdigit() or last.startswith("0x"):
         try:
-            address = ipaddress.IPv4Address(host)
+            return str(ipaddress.IPv4Address(mapped))
         except ValueError:
             raise ActionError("the link's host isn't a plain IP address or name") from None
-        return str(address)
-    try:
-        return host.encode("idna").decode("ascii").lower()
-    except (UnicodeError, ValueError):
-        raise ActionError("the link's host isn't a valid name") from None
+    return mapped + ("." if host.endswith(".") else "")
 
 
 def link_host(url: str) -> str | None:
@@ -328,6 +354,7 @@ on run argv
         if theNotes is not "" then set body of newReminder to theNotes
         if hasDue is "1" then
             set theDate to current date
+            set day of theDate to 1
             set year of theDate to (item 4 of argv as integer)
             set month of theDate to (item 5 of argv as integer)
             set day of theDate to (item 6 of argv as integer)
@@ -346,6 +373,7 @@ on run argv
     set theTitle to item 1 of argv
     set theNotes to item 2 of argv
     set startDate to current date
+    set day of startDate to 1
     set year of startDate to (item 3 of argv as integer)
     set month of startDate to (item 4 of argv as integer)
     set day of startDate to (item 5 of argv as integer)
@@ -577,7 +605,9 @@ def consequence(name: str, params: dict, runner: "Runner | None" = None) -> str:
     if name == "create_note":
         return "Saves a note in the Drafts folder of your knowledge base."
     if name == "open_url":
-        return f"Opens {link_host(p['url'])} in your browser."
+        host = link_host(p["url"])
+        return (f"Opens {host} in your browser." if host else
+                "Can't run as it is: the link's host isn't valid.")
     return "Copies the text to your clipboard, replacing what's there."
 
 
