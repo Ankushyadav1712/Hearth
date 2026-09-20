@@ -271,11 +271,12 @@ def _show_card(card: dict, detail: bool = False, runner=None) -> None:
     if detail and card["sources"]:
         print(f"      from: {', '.join(card['sources'])}")
     if card["result"]:
-        print(f"      result: {card['result']}")
+        label = "failed" if card["status"] == "failed" else "result"
+        print(f"      {label}: {actions.clean_text(str(card['result']))}")
 
 
 def cmd_cards(args: argparse.Namespace) -> int:
-    from . import actions, cards
+    from . import actions, cards, status
     from .llm import CloudError, EgressRefused, LocalLLMError, OllamaClient
 
     cfg = config.load()
@@ -297,10 +298,23 @@ def cmd_cards(args: argparse.Namespace) -> int:
                     _show_card(store.get_card(card_id))
             return 0
 
-        if args.action in ("show", "fire", "dismiss", "edit") and not args.id:
+        if args.action in ("show", "fire", "dismiss", "edit", "retry") and not args.id:
             print(f"Which card? Try `hearth cards` then `hearth cards {args.action} <id>`.",
                   file=sys.stderr)
             return 2
+
+        if args.action == "list" and args.failed:
+            failed = store.list_cards("failed")
+            if not failed:
+                print("No cards have failed.")
+                return 0
+            print(f"{len(failed)} card(s) failed. `hearth cards retry <id>` puts one back.\n")
+            for card in failed:
+                _show_card(card)
+                if str(card["result"] or "").startswith(cards.MAYBE_RAN):
+                    print("      check the app: this one may already have run")
+                print()
+            return 0
 
         if args.action == "list":
             pending = store.list_cards("pending")
@@ -323,6 +337,28 @@ def cmd_cards(args: argparse.Namespace) -> int:
 
         if args.action == "show":
             _show_card(card, detail=True, runner=actions.Runner.from_config(cfg))
+            return 0
+
+        if args.action == "retry":
+            # A card that failed (an app wasn't running, a permission was refused...) goes back
+            # to the waiting list, to be looked at and fired again.
+            if card["status"] != "failed":
+                print(f"Card {args.id} is {card['status']}, not failed: only a card that "
+                      "failed can be put back.", file=sys.stderr)
+                return 1
+            if str(card["result"] or "").startswith(cards.MAYBE_RAN) and not args.yes:
+                print(f"Card {args.id} may already have run: {card['result']}\n"
+                      "Check the app first. If it didn't happen, put it back with "
+                      f"`hearth cards retry {args.id} --yes`.", file=sys.stderr)
+                return 1
+            store.retry_card(args.id, time.time() + cards.EXPIRY_DAYS * 86400)
+            status.refresh(cfg, store)
+            fresh = store.get_card(args.id)
+            if fresh["status"] != "pending":
+                print(f"Card {args.id} is {fresh['status']}, not waiting.", file=sys.stderr)
+                return 1
+            print(f"Card {args.id} is waiting again.")
+            _show_card(fresh, detail=True, runner=actions.Runner.from_config(cfg))
             return 0
 
         if args.action == "dismiss":
@@ -352,7 +388,7 @@ def cmd_cards(args: argparse.Namespace) -> int:
             return 0
 
         # fire: what runs is exactly what was shown here, or nothing
-        runner = actions.Runner.from_config(cfg, dry_run=args.dry_run)
+        runner = actions.Runner.from_config(cfg, dry_run=args.dry_run, interactive=True)
         _show_card(card, detail=True, runner=runner)
         shown = cards.confirm_digest(card, runner)
         if not args.yes:
@@ -368,6 +404,11 @@ def cmd_cards(args: argparse.Namespace) -> int:
         except cards.Changed:
             print(f"Did not run: card {args.id} changed since it was shown. Look again with "
                   f"`hearth cards show {args.id}`.", file=sys.stderr)
+            return 1
+        except actions.Uncertain as e:
+            print(f"May have run: {e}\n"
+                  "Check the app before trying again; the card is marked failed "
+                  f"(`hearth cards retry {args.id} --yes` puts it back).", file=sys.stderr)
             return 1
         except (actions.ActionError, cards.NotFireable) as e:
             print(f"Did not run: {e}", file=sys.stderr)
@@ -891,11 +932,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("cards", help="proactive suggestions you approve one by one")
     s.add_argument("action", nargs="?", default="list",
-                   choices=["list", "make", "show", "fire", "dismiss", "edit"])
+                   choices=["list", "make", "show", "fire", "dismiss", "edit", "retry"])
     s.add_argument("id", nargs="?", type=int)
     s.add_argument("--days", type=int, default=21, help="how far back to look (make)")
     s.add_argument("--set", action="append", help="key=value (edit)")
     s.add_argument("--yes", action="store_true", help="skip the confirmation (fire)")
+    s.add_argument("--failed", action="store_true", help="list the cards that failed")
     s.add_argument("--dry-run", action="store_true", help="show what would happen (fire)")
     s.set_defaults(func=cmd_cards)
 

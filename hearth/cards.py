@@ -254,7 +254,8 @@ class Changed(NotFireable):
     the confirmation is too old. Nothing ran."""
 
 
-CONFIRM_TTL = 120            # seconds a confirmation from the menu bar stays good
+CONFIRM_TTL = 120                # seconds a confirmation from the menu bar stays good
+MAYBE_RAN = "may have run:"      # a failure that could have left something behind            # seconds a confirmation from the menu bar stays good
 STUCK_AFTER = 600            # a card claimed this long ago and never finished can be dismissed
 
 
@@ -307,18 +308,33 @@ def fire(store: Store, card_id: int, runner: actions.Runner | None = None, *,
         try:
             status.refresh(None, store, wait=1.0)
         except BaseException:
-            store.release_card(card_id)
+            store.release_card(card_id, time.time() + EXPIRY_DAYS * 86400)
             raise
         try:
             result = actions.run(card["action_type"], card["params"], runner)
+        except actions.Blocked as e:
+            # Nothing ran, and it isn't the card's fault: leave it waiting, and say where it
+            # can be run instead.
+            store.release_card(card_id, time.time() + EXPIRY_DAYS * 86400)
+            store.log_audit(card_id, card["action_type"], card["params"], f"blocked: {e}")
+            where = " The card is still waiting." if getattr(runner, "interactive", False) else (
+                f" This card is still waiting: `hearth cards fire {card_id}`.")
+            raise actions.Blocked(f"{e}{where}") from None
+        except actions.Uncertain as e:
+            # It may have run: the card is marked so, and putting it back asks first.
+            store.finish_card(card_id, "failed", f"{MAYBE_RAN} {e}")
+            store.log_audit(card_id, card["action_type"], card["params"], f"{MAYBE_RAN} {e}")
+            raise
         except actions.ActionError as e:
             store.finish_card(card_id, "failed", str(e))
             store.log_audit(card_id, card["action_type"], card["params"], f"failed: {e}")
             raise
         except BaseException as e:
-            store.finish_card(card_id, "failed", f"failed ({type(e).__name__})")
+            # Stopped in the middle (a Ctrl-C during the wait, say): the app may have had it.
+            store.finish_card(card_id, "failed",
+                              f"{MAYBE_RAN} it stopped part-way ({type(e).__name__})")
             store.log_audit(card_id, card["action_type"], card["params"],
-                            f"failed: {type(e).__name__}")
+                            f"{MAYBE_RAN} {type(e).__name__}")
             raise
         store.finish_card(card_id, "done", result)
         store.log_audit(card_id, card["action_type"], card["params"], f"done: {result}")

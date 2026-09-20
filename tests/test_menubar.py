@@ -1758,8 +1758,8 @@ def test_the_helper_log_has_ids_and_outcomes_never_card_text(hearth_home, tmp_pa
     from hearth.web import app as web
 
     monkeypatch.setattr(actions.Runner, "from_config",
-                        classmethod(lambda cls, cfg, dry_run=False: cls(kb_dir=tmp_path,
-                                                                        dry_run=dry_run)))
+                        classmethod(lambda cls, cfg, dry_run=False, **kw: cls(kb_dir=tmp_path,
+                                                                            dry_run=dry_run)))
     client = web_client(config.load(), events=web._log_event)
     auth = {"x-hearth-token": TOKEN32}
     with Store() as store:
@@ -2005,8 +2005,8 @@ def test_the_apps_requests_do_what_they_say_against_the_real_helper(harness, hea
     from urllib.parse import urlsplit
 
     monkeypatch.setattr(actions.Runner, "from_config",
-                        classmethod(lambda cls, cfg, dry_run=False: cls(kb_dir=tmp_path,
-                                                                        dry_run=dry_run)))
+                        classmethod(lambda cls, cfg, dry_run=False, **kw: cls(kb_dir=tmp_path,
+                                                                            dry_run=dry_run)))
     plist = scheduler.plist_path()
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({"Label": scheduler.LABEL}))
@@ -2109,7 +2109,7 @@ def test_only_the_helpers_own_ok_counts(harness):
         assert got[-1]["phase"].startswith("failed"), answer
     lost = flow(harness, {"op": "ask", "digest": d, "now": 0},
                 {"op": "confirm", "current": d, "now": 1}, {"op": "answer", "lost": True})
-    assert lost[-1]["phase"].startswith("failed: No answer") and "may have run" in \
+    assert lost[-1]["phase"].startswith("failed: no answer") and "may have run" in \
         lost[-1]["phase"]
     helper = {"schema": 1, "pid": 4242, "port": 50123, "token": TOKEN32}
     assert ask(harness, "pong", [
@@ -2300,8 +2300,8 @@ def test_a_finished_run_and_a_page_in_use_keep_the_helper(hearth_home):
 def test_a_broken_config_stops_actions_not_the_view(hearth_home, tmp_path, monkeypatch):
     config.write_default()
     monkeypatch.setattr(actions.Runner, "from_config",
-                        classmethod(lambda cls, cfg, dry_run=False: cls(kb_dir=tmp_path,
-                                                                        dry_run=dry_run)))
+                        classmethod(lambda cls, cfg, dry_run=False, **kw: cls(kb_dir=tmp_path,
+                                                                            dry_run=dry_run)))
     client = TestClient_live()
     auth = {"x-hearth-token": TOKEN32}
     with Store() as store:
@@ -2413,8 +2413,8 @@ def test_a_log_that_cant_be_written_never_changes_an_outcome(hearth_home, tmp_pa
     from hearth.web import app as web
 
     monkeypatch.setattr(actions.Runner, "from_config",
-                        classmethod(lambda cls, cfg, dry_run=False: cls(kb_dir=tmp_path,
-                                                                        dry_run=dry_run)))
+                        classmethod(lambda cls, cfg, dry_run=False, **kw: cls(kb_dir=tmp_path,
+                                                                            dry_run=dry_run)))
     real_print = builtins.print
 
     def dead_terminal(*a, **kw):
@@ -2482,3 +2482,262 @@ def test_a_confirmation_lapses_if_the_clock_goes_back(harness):
                {"op": "seen", "current": d, "now": 999.5},            # tiny jitter: fine
                {"op": "seen", "current": d, "now": 400})              # the clock went back
     assert [g["phase"] for g in got] == ["confirming", "confirming", "expired"]
+
+
+# --- a card macOS blocked stays waiting -----------------------------------------------------------
+
+def blocked_runner(tmp_path, interactive=False):
+    class Refused(actions.Runner):
+        def osascript(self, script, args, app="the app"):
+            message, _ = actions._apple_error("execution error: Not authorized. (-1743)", app,
+                                              interactive=self.interactive)
+            raise actions.Blocked(message)
+    return Refused(kb_dir=tmp_path, interactive=interactive)
+
+
+def reminder_card(store, fp="r1"):
+    return store.add_card(title="Book the dentist", why="Mentioned twice",
+                          action_type="create_reminder",
+                          params={"title": "Book the dentist", "due": "2026-10-05 09:00"},
+                          sources=[], fingerprint=fp, expires_at=time.time() + 86400)
+
+
+def test_a_card_macos_blocked_stays_waiting(hearth_home, tmp_path, monkeypatch):
+    from hearth import cards
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)          # as under launchd
+    with Store() as store:
+        card = reminder_card(store)
+        with pytest.raises(actions.Blocked) as refused:
+            cards.fire(store, card, blocked_runner(tmp_path))
+        assert "in a terminal" in str(refused.value)
+        assert f"hearth cards fire {card}" in str(refused.value)
+        fresh = store.get_card(card)
+        assert fresh["status"] == "pending" and fresh["claimed_at"] is None
+        assert [row["outcome"].split(":")[0] for row in store.recent("audit", 5)] == ["blocked"]
+        published = json.loads(status.status_path().read_text())
+        assert [c["id"] for c in published["cards"]] == [card]      # still in the menu
+        # It runs from a terminal, where the permission belongs to the terminal.
+        assert "reminder" in cards.fire(store, card, AllowedRunner(tmp_path))
+        assert store.get_card(card)["status"] == "done"
+
+
+class AllowedRunner(actions.Runner):
+    """A terminal's permission covers it: the same card then runs."""
+
+    def osascript(self, script, args, app="the app"):
+        return "ok"
+
+
+def test_the_dashboard_and_menu_say_a_blocked_card_is_still_waiting(hearth_home, tmp_path,
+                                                                    monkeypatch, capsys):
+    from hearth.web import app as web
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    monkeypatch.setattr(actions.Runner, "from_config",
+                        classmethod(lambda cls, cfg, dry_run=False, **kw: blocked_runner(tmp_path)))
+    client = web_client(config.load(), events=web._log_event)
+    auth = {"x-hearth-token": TOKEN32}
+    with Store() as store:
+        card = reminder_card(store)
+    shown = client.get("/api/cards", headers=auth).json()[0]["confirm"]
+    refused = client.post(f"/api/cards/{card}/fire?expect={shown}", headers=auth)
+    assert refused.status_code == 400 and refused.json()["blocked"] is True
+    assert "in a terminal" in refused.json()["error"]
+    assert [c["id"] for c in client.get("/api/cards", headers=auth).json()] == [card]
+    assert f"fire card={card} blocked" in capsys.readouterr().out
+
+
+def test_retry_gives_an_old_card_a_fresh_lease(hearth_home, tmp_path):
+    from hearth import cards
+
+    with Store() as store:
+        card = store.add_card(title="Book the dentist", why="w", action_type="create_reminder",
+                              params={"title": "Book the dentist"}, sources=[], fingerprint="old",
+                              expires_at=time.time() - 86400)      # it failed days ago
+
+        class Broken(actions.Runner):
+            def osascript(self, script, args, app="the app"):
+                raise actions.ActionError("Reminders isn't running")
+        with pytest.raises(actions.ActionError):
+            cards.fire(store, card, Broken(kb_dir=tmp_path))
+    assert cli.main(["cards", "retry", str(card)]) == 0
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"       # not swept away as expired
+        assert [c["id"] for c in store.list_cards("pending")] == [card]
+    assert [c["id"] for c in json.loads(status.status_path().read_text())["cards"]] == [card]
+
+
+def test_a_card_that_may_have_run_is_not_put_back_without_a_word(hearth_home, tmp_path,
+                                                                 monkeypatch, capsys):
+    from hearth import cards
+
+    with Store() as store:
+        card = reminder_card(store)
+
+        def timeout(args, **kw):
+            raise subprocess.TimeoutExpired(args, actions.TIMEOUT)
+        monkeypatch.setattr(actions.subprocess, "run", timeout)
+        with pytest.raises(actions.Uncertain):
+            cards.fire(store, card, actions.Runner(kb_dir=tmp_path))
+    assert cli.main(["cards", "list", "--failed"]) == 0
+    listed = capsys.readouterr().out
+    assert "may already have run" in listed
+    assert listed.count("did not respond") == 1          # said once, not twice
+    assert cli.main(["cards", "retry", str(card)]) == 1
+    assert "Check the app first" in capsys.readouterr().err
+    with Store() as store:
+        assert store.get_card(card)["status"] == "failed"
+    assert cli.main(["cards", "retry", str(card), "--yes"]) == 0
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"
+
+
+def test_the_terminal_is_told_what_to_do_without_being_sent_to_a_terminal(hearth_home, tmp_path,
+                                                                          monkeypatch, capsys):
+    from hearth import cards
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)       # a plain shell, no terminal hints
+    with Store() as store:
+        card = reminder_card(store)
+
+    def refused(args, **kw):
+        return subprocess.CompletedProcess(args, 1, "", "execution error: Not authorized (-1743)")
+    monkeypatch.setattr(actions.subprocess, "run", refused)
+    assert cli.main(["cards", "fire", str(card), "--yes"]) == 1
+    said = capsys.readouterr().err
+    assert "Allow" in said and "Automation" in said
+    assert "Run this one in a terminal" not in said     # you are at one
+    assert "The card is still waiting." in said
+    assert "hearth cards fire" not in said              # which is what you just ran
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"
+    del cards
+
+
+def test_hearth_cards_retry_puts_a_failed_card_back(hearth_home, tmp_path, monkeypatch, capsys):
+    from hearth import cards
+
+    with Store() as store:
+        card = reminder_card(store)
+
+        class Broken(actions.Runner):
+            def osascript(self, script, args, app="the app"):
+                raise actions.ActionError("Reminders isn't running")
+        with pytest.raises(actions.ActionError):
+            cards.fire(store, card, Broken(kb_dir=tmp_path))
+        assert store.get_card(card)["status"] == "failed"
+    assert cli.main(["cards", "list", "--failed"]) == 0
+    listed = capsys.readouterr().out
+    assert "1 card(s) failed" in listed and "Reminders isn't running" in listed
+    assert cli.main(["cards", "retry", str(card)]) == 0
+    assert "waiting again" in capsys.readouterr().out
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"
+        assert json.loads(status.status_path().read_text())["cards"][0]["id"] == card
+    assert cli.main(["cards", "retry", str(card)]) == 1          # it isn't failed any more
+    assert "not failed" in capsys.readouterr().err
+
+
+@needs_swift
+def test_the_menu_says_what_came_of_a_card_in_the_right_place(harness):
+    got = ask(harness, "outcome", [
+        {"name": "Dentist", "still_waiting": True, "status": 400,
+         "body": '{"ok": false, "blocked": true, "error": "macOS won\'t let Hearth\'s helper."}'},
+        {"name": "Dentist", "still_waiting": False, "status": 400,
+         "body": '{"ok": false, "error": "Reminders isn\'t running"}'},
+        {"name": "Notes", "still_waiting": False, "status": 200,
+         "body": '{"ok": true, "result": "saved"}'},
+        {"name": "Dentist", "still_waiting": True, "lost": True},
+        {"name": "Dentist", "still_waiting": True, "down": True}])
+    blocked, failed, done, lost, down = got
+    assert blocked["phase"] == "failed" and blocked["notices"] == []      # said on the card
+    assert failed["phase"] == "gone" and failed["notices"] == ["Dentist didn't run: Reminders "
+                                                               "isn't running"]
+    assert done["notices"] == ["Notes: saved"] and done["phase"] == "gone"
+    assert lost["phase"] == "gone" and "may have run" in lost["notices"][0]
+    assert down["phase"] == "failed" and down["helper_down"] is True      # nothing was sent
+
+
+def test_an_action_that_may_have_run_says_so_everywhere(hearth_home, tmp_path, monkeypatch,
+                                                        capsys):
+    from hearth import cards
+
+    with Store() as store:
+        card = reminder_card(store)
+
+    def part_way(args, **kw):
+        return subprocess.CompletedProcess(args, 1, "",
+                                           f"{actions.REACHED}\nerror: Reminders quit (-609)")
+    monkeypatch.setattr(actions.subprocess, "run", part_way)
+    # The terminal is told it may have run, not that it didn't.
+    assert cli.main(["cards", "fire", str(card), "--yes"]) == 1
+    said = capsys.readouterr().err
+    assert said.startswith("May have run:") and "stopped part-way" in said
+    with Store() as store:
+        assert store.get_card(card)["result"].startswith(cards.MAYBE_RAN)
+    # And so is the dashboard (and through it, the menu).
+    monkeypatch.setattr(actions.Runner, "from_config",
+                        classmethod(lambda cls, cfg, dry_run=False, **kw: cls(kb_dir=tmp_path,
+                                                                              dry_run=dry_run)))
+    assert cli.main(["cards", "retry", str(card), "--yes"]) == 0
+    client = web_client(config.load())
+    auth = {"x-hearth-token": TOKEN32}
+    shown = client.get("/api/cards", headers=auth).json()[0]["confirm"]
+    answered = client.post(f"/api/cards/{card}/fire?expect={shown}", headers=auth)
+    assert answered.status_code == 400 and answered.json()["maybe_ran"] is True
+    assert answered.json()["error"].startswith("It may have run")
+    with Store() as store:
+        assert store.get_card(card)["status"] == "failed"
+
+
+def test_a_blocked_card_keeps_its_place_even_if_its_week_ran_out(hearth_home, tmp_path,
+                                                                 monkeypatch):
+    from hearth import cards
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    with Store() as store:
+        card = store.add_card(title="Book the dentist", why="w", action_type="create_reminder",
+                              params={"title": "Book the dentist"}, sources=[], fingerprint="old",
+                              expires_at=time.time() - 60)          # its week ran out
+        with pytest.raises(actions.Blocked):
+            cards.fire(store, card, blocked_runner(tmp_path))
+        fresh = store.get_card(card)
+        assert fresh["status"] == "pending" and fresh["expires_at"] > time.time()
+        assert [c["id"] for c in store.list_cards("pending")] == [card]
+    assert [c["id"] for c in json.loads(status.status_path().read_text())["cards"]] == [card]
+
+
+def test_a_dashboard_you_started_yourself_says_so(hearth_home, tmp_path, monkeypatch):
+    from hearth.web import app as web
+
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    monkeypatch.setattr(actions.Runner, "from_config",
+                        classmethod(lambda cls, cfg, dry_run=False, interactive=False: (
+                            blocked_runner(tmp_path) if not interactive
+                            else blocked_runner(tmp_path, interactive=True))))
+    with Store() as store:
+        card = reminder_card(store)
+    from fastapi.testclient import TestClient
+
+    from test_kb import FakeWriterModel
+    auth = {"x-hearth-token": TOKEN32}
+    mine = TestClient(web.create_app(config.load(), TOKEN32, model_factory=FakeWriterModel,
+                                     interactive=True))
+    shown = mine.get("/api/cards", headers=auth).json()[0]["confirm"]
+    said = mine.post(f"/api/cards/{card}/fire?expect={shown}", headers=auth).json()["error"]
+    assert "iTerm" in said and "background helper" not in said
+
+
+def test_a_dashboard_you_run_yourself_is_marked_as_yours(hearth_home, monkeypatch, capsys):
+    import uvicorn
+
+    from hearth.web import app as web
+
+    seen = {}
+    monkeypatch.setattr(web, "create_app", lambda *a, **kw: seen.update(kw) or object())
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    web.serve(config.load(), port=8765)
+    assert seen["interactive"] is True                 # you started it, from a terminal
+    assert seen["hosts"] == frozenset({"127.0.0.1:8765", "localhost:8765"})
+    capsys.readouterr()

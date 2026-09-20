@@ -66,8 +66,8 @@ struct CardFlow: Equatable {
         case .helperDown:
             phase = .failed("Hearth's helper didn't start, so nothing was run.")
         case .noAnswer:
-            phase = .failed("No answer from Hearth's helper: it may have run. Look for it (and at "
-                            + "this card) before trying again.")
+            phase = .failed("no answer from Hearth's helper, so it may have run: look for it "
+                            + "before trying again.")
         case .answered(let response) where response.ok:
             phase = .done(Clean.text(response.result ?? "Done."))
         case .answered(let response) where response.changed:
@@ -163,5 +163,25 @@ struct Interaction: Equatable {
     mutating func note(_ text: String, now: Double) {
         notices.append(Notice(text: Clean.text(text), at: now))
         notices = Array(notices.suffix(3))
+    }
+
+    /// What came of running a card: said on the card while it is still waiting (macOS refusing
+    /// a permission leaves it there), and on its own line once it has left the list.
+    mutating func finished(card id: Int, named name: String, _ result: HelperResult,
+                           stillWaiting: Bool, now: Double) {
+        heard(result, now: now)
+        flows[id]?.finished(result)
+        if stillWaiting && result != .noAnswer { return }     // it's said on the card itself
+        switch flows[id]?.phase {
+        case .done(let what)?:
+            note("\(name): \(what)", now: now)
+        case .failed(let why)? where result == .noAnswer:
+            note("\(name): \(why)", now: now)
+        case .failed(let why)?:
+            note("\(name) didn't run: \(why)", now: now)
+        default:
+            return                                   // not sent, or changed: said on the card
+        }
+        flows[id] = nil
     }
 }

@@ -442,11 +442,25 @@ class Store:
             cur = self.conn.execute(sql, args)
         return cur.rowcount == 1
 
-    def release_card(self, card_id: int) -> None:
-        """Give back a claim that ran nothing (stopped before the action started)."""
+    def retry_card(self, card_id: int, expires_at: float) -> bool:
+        """Put a card that failed back in the waiting list (after fixing what stopped it),
+        with at least `expires_at` to live: a card that failed days ago would otherwise be
+        swept away as expired the moment it went back."""
         with self.tx():
-            self.conn.execute("UPDATE cards SET status='pending', claimed_at=NULL "
-                              "WHERE id=? AND status='approved'", (card_id,))
+            cur = self.conn.execute(
+                "UPDATE cards SET status='pending', claimed_at=NULL, result=NULL, "
+                "expires_at=MAX(COALESCE(expires_at, 0), ?) WHERE id=? AND status='failed'",
+                (expires_at, card_id))
+        return cur.rowcount == 1
+
+    def release_card(self, card_id: int, expires_at: float) -> None:
+        """Give back a claim that ran nothing (stopped before the action started), with at
+        least `expires_at` to live: a card whose week had lapsed would otherwise be swept away
+        as expired by the very next listing."""
+        with self.tx():
+            self.conn.execute("UPDATE cards SET status='pending', claimed_at=NULL, "
+                              "expires_at=MAX(COALESCE(expires_at, 0), ?) "
+                              "WHERE id=? AND status='approved'", (expires_at, card_id))
 
     def finish_card(self, card_id: int, status: str, result: str) -> None:
         with self.tx():

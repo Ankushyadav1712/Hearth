@@ -14,13 +14,17 @@ so the net here is wide (the rules are in tests/guard/hearth_test_guard.py):
 - an attempt fails the test at teardown even if the error was swallowed or happened in a child.
 """
 
+import importlib.util
+import marshal
 import os
 import sys
 from pathlib import Path
+from types import CodeType
 
 import pytest
 
 GUARD_DIR = Path(__file__).with_name("guard")
+REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(GUARD_DIR))
 import hearth_test_guard as guard  # noqa: E402
 
@@ -29,10 +33,60 @@ PROXY_VARS = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PRO
 KEY_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "HEARTH_CLOUD_API_KEY")
 
 
+def same_code(a, b) -> bool:
+    """Is this the same compiled code? Compared piece by piece, because the bytes a code
+    object is stored as depend on the run that stored it (a set constant is written in the
+    order its members happened to hash in)."""
+    if isinstance(a, CodeType) or isinstance(b, CodeType):
+        return (isinstance(a, CodeType) and isinstance(b, CodeType)
+                and a.co_code == b.co_code and a.co_name == b.co_name
+                and a.co_names == b.co_names and a.co_varnames == b.co_varnames
+                and a.co_flags == b.co_flags and same_code(a.co_consts, b.co_consts))
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(same_code(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
+def stale_bytecode(folders=("hearth", "tests")):
+    """Files whose cached bytecode is no longer the file's own code.
+
+    Python reuses a .pyc when the source's timestamp and size still match the ones recorded in
+    it, so a change that keeps both (one word swapped for another of the same length, say)
+    leaves the old bytecode in place: the tests would then check code that is not in any file.
+    Returns the sources that disagree with their cache, newest problem first.
+    """
+    wrong = []
+    for folder in folders:
+        for source in sorted((REPO / folder).rglob("*.py")):
+            cached = Path(importlib.util.cache_from_source(str(source)))
+            if not cached.exists():
+                continue
+            try:
+                raw = cached.read_bytes()
+                if raw[:4] != importlib.util.MAGIC_NUMBER:
+                    continue                    # another Python's cache: this run won't use it
+                # Compiled the way importlib compiles it, so only a stale cache differs.
+                fresh = compile(source.read_bytes(), str(source), "exec", dont_inherit=True)
+                same = same_code(marshal.loads(raw[16:]), fresh)
+            except Exception:
+                same = False                    # unreadable cache: don't trust it either
+            if not same:
+                wrong.append(source.relative_to(REPO))
+    return wrong
+
+
 def pytest_configure(config):
     # Audit hooks can't be removed, so install once; outside tests it only ever refuses the
     # programs and connections listed in the guard.
     guard.install()
+    # Before anything is imported: a run against stale bytecode can pass while the code in the
+    # files is broken, which is the one failure a test suite must never have.
+    if wrong := stale_bytecode():
+        raise pytest.UsageError(
+            "cached bytecode no longer matches the source, so this run would not be testing "
+            "the files as they are: " + ", ".join(str(p) for p in wrong)
+            + "\nRemove the caches and run again: "
+            "find . -name __pycache__ -type d -not -path './.venv/*' -exec rm -rf {} +")
 
 
 @pytest.fixture(autouse=True)
