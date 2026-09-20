@@ -77,11 +77,17 @@ def cmd_sources(args: argparse.Namespace) -> int:
             state = src.status()
             extra = ""
             if name in ("imessage", "whatsapp") and enabled:
-                n = len(cfg.source(name).include_chats)
-                extra = f"  ({n} chat{'s' if n != 1 else ''} opted in)"
+                source = cfg.source(name)
+                n = len(source.include_chats)
+                extra = ({"listed": f"  ({n} chat{'s' if n != 1 else ''} opted in)",
+                          "all": "  (every conversation bar one-way senders)",
+                          "everything": "  (every chat)"}[source.chats])
+                if source.chats != "listed" and source.exclude_chats:
+                    extra = extra[:-1] + f", {len(source.exclude_chats)} excluded)"
             print(f" {'on ' if enabled else 'off'}  {name:<9} {state}{extra}")
-        print("\nEnable sources in ~/.hearth/config.toml. Chat sources read only the chats you "
-              "list in include_chats (see `hearth sources chats imessage`).")
+        print("\nEnable sources in ~/.hearth/config.toml. A chat source reads the chats you list "
+              'in include_chats, or every conversation with chats = "all" '
+              "(see `hearth sources chats imessage`).")
         return 0
 
     name = args.name
@@ -96,8 +102,16 @@ def cmd_sources(args: argparse.Namespace) -> int:
                 print(f"{name} has no chats.", file=sys.stderr)
                 return 2
             rows = src.list_chats()
+            mode = cfg.source(name).chats
+            reads = {"listed": f"Reading the ones you listed (✓). Add a name or number to "
+                               f"[sources.{name}] include_chats to opt in.",
+                     "all": f"Reading every conversation (✓) but the one-way ones — a number "
+                            f"you have never answered that isn't in Contacts — and anything in "
+                            f"[sources.{name}] exclude_chats.",
+                     "everything": f"Reading every chat (✓) except [sources.{name}] "
+                                   f"exclude_chats."}
             print(f"Chats in {name} (messages in the last {cfg.source(name).days} days). "
-                  f"Add a name or number to [sources.{name}] include_chats to opt in.\n")
+                  f"{reads[mode]}\n")
             for chat, count, included in rows[: args.limit]:
                 mark = "✓" if included else " "
                 kind = "group" if chat.is_group else "1:1  "

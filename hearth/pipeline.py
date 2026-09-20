@@ -375,9 +375,10 @@ def summarize(result: IngestResult, cfg: config.Config) -> list[str]:
 
     for name in ("imessage", "whatsapp"):
         source = cfg.source(name)
-        if source.enabled and not source.include_chats:
+        if source.enabled and source.chats == "listed" and not source.include_chats:
             lines.append(f"{SOURCE_LABELS[name]}: no chats selected yet. Pick them with "
-                         f"`hearth sources chats {name}` and add them to include_chats.")
+                         f"`hearth sources chats {name}` and add them to include_chats, or set "
+                         f'chats = "all" to read every conversation.')
     for name, reason in result.errors.items():
         lines.append(f"{SOURCE_LABELS.get(name, name)}: {reason}")
     for name, notes in result.notes.items():

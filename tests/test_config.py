@@ -61,6 +61,9 @@ def test_kb_path_expands_against_hearth_home(hearth_home):
         ('[llm.cloud]\ntasks = 5', "tasks must be a list"),
         ('[sources.files]\npaths = "~/Docs"', "paths must be a list"),
         ('[sources.files]\nenabled = "yes"', "enabled must be true or false"),
+        ('[sources.whatsapp]\nchats = "some"', "chats must be one of"),
+        ('[sources.whatsapp]\nchats = true', "chats must be text in quotes"),
+        ('[sources.whatsapp]\nexclude_chats = "Sam"', "exclude_chats must be a list"),
     ],
 )
 def test_invalid_configs_are_rejected(toml, message):
