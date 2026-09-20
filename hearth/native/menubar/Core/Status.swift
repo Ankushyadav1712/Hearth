@@ -25,6 +25,8 @@ struct JSON {
         return Int(value)
     }
 
+    var isNull: Bool { raw == nil || raw is NSNull }
+
     var bool: Bool? {
         guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
         return n.boolValue

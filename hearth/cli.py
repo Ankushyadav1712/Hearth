@@ -432,8 +432,13 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from .web.app import serve
+    from .web.app import serve, serve_background
 
+    if args.background:
+        # The menu bar's helper, started by launchd (ai.hearth.dashboard): no browser, no
+        # terminal, gone after a while of nothing to do.
+        serve_background(config.load(), idle_minutes=args.idle_minutes)
+        return 0
     try:
         serve(config.load(), port=args.port, open_browser=not args.no_open)
     except KeyboardInterrupt:
@@ -629,8 +634,9 @@ def cmd_app(args: argparse.Namespace) -> int:
         except menubar.AppError as e:
             print(f"Could not install the menu-bar app: {e}", file=sys.stderr)
             return 1
-        except RuntimeError as e:                    # launchctl refused the login item
-            print(f"The app is in place, but macOS wouldn't start it: {e}", file=sys.stderr)
+        except RuntimeError as e:                    # launchctl refused the app's login item
+            print(f"The app is in place, but macOS wouldn't load its login item ({e}).",
+                  file=sys.stderr)
             return 1
         except OSError as e:
             where = f" ({e.filename})" if e.filename else ""
@@ -641,10 +647,19 @@ def cmd_app(args: argparse.Namespace) -> int:
               + f" in {done.seconds:.0f} s. Look for the flame in the menu bar.")
         print(f"  app:        {done.bundle}")
         print(f"  login item: {done.agent} (starts it when you log in)")
-        print("  It holds no macOS permissions: it reads Hearth's status file and asks launchd "
-              "whether the nightly job is loaded, nothing else.")
+        print(f"  its helper: {menubar.helper_agent_path()} (started only when the menu acts)")
+        print("  The app holds no macOS permissions. It reads Hearth's status file and asks "
+              "launchd whether the nightly job is loaded; running a card, Run now and switching "
+              "the nightly run back on are done by the helper, as the same Python as the "
+              "nightly job.")
         print("  Quit it from its menu; `hearth app open` starts it again, "
-              "`hearth app uninstall` removes it.")
+              "`hearth app uninstall` removes both.")
+        if done.helper_problem:
+            print(f"\n  ! macOS wouldn't load the helper ({done.helper_problem}). The menu shows "
+                  "everything, but can't act until it loads: it may be switched off in System "
+                  "Settings → General → Login Items & Extensions; `hearth app install` again "
+                  "retries.", file=sys.stderr)
+            return 1
         return 0
 
     if args.action == "uninstall":
@@ -680,6 +695,11 @@ def cmd_app(args: argparse.Namespace) -> int:
         problems.append("it isn't set to start at login")
     elif state["loaded"] is False:
         problems.append("its login item isn't loaded")
+    if not state["helper"]:
+        problems.append("its helper (which runs cards for it) isn't set up")
+    elif state["helper_loaded"] is False:
+        problems.append("its helper (which runs cards for it) isn't loaded: if it's switched off "
+                        "in System Settings → General → Login Items & Extensions, switch it on")
     for problem in problems:
         print(f"  ! {problem}")
     if problems:
@@ -894,6 +914,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("serve", help="open the local dashboard in your browser")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-open", action="store_true", help="don't open a browser window")
+    s.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--idle-minutes", type=float, default=10.0, help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("run", help="one full pass: read, triage, knowledge base, cards")

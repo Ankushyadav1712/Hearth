@@ -33,6 +33,7 @@ from pathlib import Path
 from . import __version__, agents, config
 
 LABEL = "ai.hearth.menubar"
+HELPER_LABEL = "ai.hearth.dashboard"    # `hearth serve --background`, started when the menu acts
 EXECUTABLE = "HearthMenu"           # not "hearth": the test guard can refuse it by name
 MODULE = "Hearth"                   # fixed, with the output name, so builds are byte-identical
 MIN_MACOS = 14
@@ -73,6 +74,14 @@ def agent_path(home: Path | None = None) -> Path:
 
 def log_path() -> Path:
     return config.data_dir() / "logs" / "menubar.log"
+
+
+def helper_agent_path(home: Path | None = None) -> Path:
+    return agents.plist_path(HELPER_LABEL, home)
+
+
+def helper_log_path() -> Path:
+    return config.data_dir() / "logs" / "dashboard.log"
 
 
 # --- what gets built ----------------------------------------------------------------------------
@@ -357,6 +366,32 @@ def build_agent() -> dict:
     return data
 
 
+def build_helper_agent() -> dict:
+    """The LaunchAgent for the menu's helper (`hearth serve --background`): started only when
+    the menu asks (launchctl kickstart), never at login and never kept alive; it exits by itself
+    after 10 idle minutes. It runs as the same Python as the nightly job, so it has the
+    permissions you gave that one, and the app needs none. It starts in ~/.hearth, not in the
+    repo's folder, and gets the PATH and HEARTH_HOME the nightly job gets."""
+    from . import scheduler
+
+    home = config.data_dir().absolute()
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")}
+    if os.environ.get("HEARTH_HOME"):
+        env["HEARTH_HOME"] = str(config.home_dir().absolute())
+    return {
+        "Label": HELPER_LABEL,
+        "ProgramArguments": [scheduler.python_executable(), "-m", "hearth", "serve",
+                             "--background"],
+        "RunAtLoad": False,
+        "LimitLoadToSessionType": "Aqua",
+        "ProcessType": "Interactive",
+        "WorkingDirectory": str(home),
+        "EnvironmentVariables": env,
+        "StandardOutPath": str(home / "logs" / "dashboard.log"),
+        "StandardErrorPath": str(home / "logs" / "dashboard.log"),
+    }
+
+
 # --- install, remove, look ------------------------------------------------------------------------
 
 @dataclass
@@ -365,6 +400,7 @@ class Installed:
     agent: Path
     built: bool             # False: the installed app was already up to date
     seconds: float
+    helper_problem: str | None = None    # its helper's login item couldn't be loaded
 
 
 def install(force: bool = False, runner=None, home: Path | None = None,
@@ -391,22 +427,36 @@ def install(force: bool = False, runner=None, home: Path | None = None,
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         built = True
-    agent = agent_path(home)
     log_path().parent.mkdir(parents=True, exist_ok=True)
+    # The helper first, so it's there when the app first asks for it. If launchd won't load
+    # it, the app is still set up (it shows everything; acting waits for the helper).
+    helper = helper_agent_path(home)
+    agents.write_plist(helper, build_helper_agent())
+    try:
+        agents.load(helper, HELPER_LABEL, runner)
+        helper_problem = None
+    except RuntimeError as e:
+        helper_problem = f"{HELPER_LABEL}: {e}"
+    agent = agent_path(home)
     agents.write_plist(agent, build_agent())
-    agents.load(agent, LABEL, runner)
+    try:
+        agents.load(agent, LABEL, runner)
+    except RuntimeError as e:
+        also = f"; {helper_problem}" if helper_problem else ""
+        raise RuntimeError(f"{LABEL}: {e}{also}") from e
     status.refresh()
-    return Installed(bundle, agent, built, time.monotonic() - started)
+    return Installed(bundle, agent, built, time.monotonic() - started, helper_problem)
 
 
 def uninstall(runner=None, home: Path | None = None) -> bool:
-    """Stop the app and remove it, its LaunchAgent and its status folder. The nightly job is
-    left alone. Returns whether there was anything to remove."""
+    """Stop the app and its helper and remove them, their LaunchAgents and the status folder.
+    The nightly job is left alone. Returns whether there was anything to remove."""
     from . import status
 
     agents.unload(LABEL, runner)
+    agents.unload(HELPER_LABEL, runner)
     removed = False
-    for path in (agent_path(home), app_dir()):
+    for path in (agent_path(home), helper_agent_path(home), app_dir()):
         if os.path.lexists(path):
             _remove(path)
             removed = True
@@ -416,7 +466,8 @@ def uninstall(runner=None, home: Path | None = None) -> bool:
 
 
 def installed(home: Path | None = None) -> bool:
-    return os.path.lexists(bundle_path()) or os.path.lexists(agent_path(home))
+    return any(os.path.lexists(p) for p in (bundle_path(), agent_path(home),
+                                            helper_agent_path(home)))
 
 
 def app_status(runner=None, home: Path | None = None) -> dict:
@@ -424,7 +475,8 @@ def app_status(runner=None, home: Path | None = None) -> dict:
     Read-only."""
     bundle = bundle_path()
     out = {"installed": os.path.lexists(bundle), "agent": os.path.lexists(agent_path(home)),
-           "trusted": None, "current": None, "loaded": None, "bundle": str(bundle),
+           "helper": os.path.lexists(helper_agent_path(home)), "trusted": None,
+           "current": None, "loaded": None, "helper_loaded": None, "bundle": str(bundle),
            "log": str(log_path())}
     if out["installed"]:
         out["trusted"] = trusted(bundle, runner)
@@ -434,6 +486,8 @@ def app_status(runner=None, home: Path | None = None) -> dict:
             out["current"] = None
     if out["agent"]:
         out["loaded"] = agents.loaded(LABEL, runner)
+    if out["helper"]:
+        out["helper_loaded"] = agents.loaded(HELPER_LABEL, runner)
     return out
 
 

@@ -21,8 +21,14 @@ AGENTS = "Library/LaunchAgents"
 # fixed at import): a test that swaps subprocess.run must be able to stop every real launchctl.
 
 def launchctl(args: list[str], runner=None) -> subprocess.CompletedProcess:
-    return (runner or subprocess.run)([LAUNCHCTL, *args], capture_output=True, text=True,
-                                      timeout=20)
+    """launchctl's answer. One that doesn't come within 20 s counts as a refusal (status 124),
+    like any other: callers report it instead of stopping half-way."""
+    try:
+        return (runner or subprocess.run)([LAUNCHCTL, *args], capture_output=True, text=True,
+                                          timeout=20)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([LAUNCHCTL, *args], 124, "",
+                                           "launchctl didn't answer in time")
 
 
 def domain() -> str:

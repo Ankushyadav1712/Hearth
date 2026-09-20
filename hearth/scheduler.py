@@ -100,6 +100,22 @@ def uninstall(runner=None, home: Path | None = None) -> bool:
     return False
 
 
+def reload(runner=None, home: Path | None = None) -> str:
+    """Switch the nightly job back on after it was unloaded, from its existing plist: never
+    rewritten here (build_plist would take this process's folder and PATH). Returns "loaded"
+    (it already was), "reloaded", or "missing" (no plist: `hearth schedule install`). Raises
+    RuntimeError when launchd refuses."""
+    path = plist_path(home)
+    if not os.path.lexists(path):
+        return "missing"
+    if agents.loaded(LABEL, runner):
+        return "loaded"
+    result = agents.launchctl(["bootstrap", agents.domain(), str(path)], runner)
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or "launchctl refused").strip())
+    return "reloaded"
+
+
 def installed(home: Path | None = None) -> bool:
     return os.path.lexists(plist_path(home))
 

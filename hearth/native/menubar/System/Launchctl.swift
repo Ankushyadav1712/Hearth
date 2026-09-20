@@ -1,7 +1,8 @@
 import Foundation
 
-/// The only program the app ever runs: /bin/launchctl, to ask whether the nightly job is loaded.
-/// Read-only (`print`), for a constant label; never a shell, never Python, never osascript.
+/// The only program the app ever runs: /bin/launchctl, to ask whether the nightly job is loaded
+/// (`print`) and to start the menu's helper (`kickstart`), for two constant labels; never a
+/// shell, never Python, never osascript. Anything that acts runs in the helper.
 enum Launchctl {
     static let timeout = 10.0
 
@@ -11,11 +12,16 @@ enum Launchctl {
             DispatchQueue.main.async { MainActor.assumeIsolated { done(nil) } }
             return
         }
-        let target = "gui/\(getuid())/\(Labels.nightly)"
         DispatchQueue.global(qos: .utility).async {
-            let loaded = run(["print", target])
+            let loaded = run(["print", "gui/\(getuid())/\(Labels.nightly)"])
             DispatchQueue.main.async { MainActor.assumeIsolated { done(loaded) } }
         }
+    }
+
+    /// Start the helper (`hearth serve --background`), waiting for launchctl to answer. A
+    /// helper that is already running is left as it is. Call it off the main thread.
+    static func startHelper() -> Bool {
+        run(["kickstart", "gui/\(getuid())/\(Labels.helper)"]) == true
     }
 
     private static func run(_ arguments: [String]) -> Bool? {

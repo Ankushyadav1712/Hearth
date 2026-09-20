@@ -6,7 +6,15 @@ import SwiftUI
 protocol MenuActions: AnyObject {
     func openNotes()
     func showLog()
+    func showHelperLog()
     func quit()
+    func askToRun(_ id: Int)
+    func cancelRun(_ id: Int)
+    func confirmRun(_ id: Int)
+    func dismiss(_ id: Int)
+    func runNow()
+    func reloadNightly()
+    func openDashboard()
 }
 
 /// The panel under the menu-bar icon. It only draws a MenuState: every decision (which
@@ -60,6 +68,28 @@ struct MenuView: View {
             if let next = state.nextRun {
                 wrapped(next).font(.caption).foregroundStyle(.secondary)
             }
+            HStack(spacing: 8) {
+                Button("Run now") { actions.runNow() }
+                    .controlSize(.small)
+                    .disabled(!state.canRunNow)
+                activity(state.runNow)
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    /// What came of a request: a spinner while it goes, then a line.
+    @ViewBuilder
+    private func activity(_ activity: Activity) -> some View {
+        switch activity {
+        case .idle:
+            EmptyView()
+        case .working:
+            Busy()
+        case .done(let what):
+            wrapped(what).font(.caption).foregroundStyle(.secondary)
+        case .failed(let why):
+            wrapped(why).font(.caption).foregroundStyle(.red)
         }
     }
 
@@ -78,6 +108,17 @@ struct MenuView: View {
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
+                        }
+                        if warning.id == "job-not-loaded" {
+                            HStack(spacing: 8) {
+                                Button("Turn the nightly run back on") { actions.reloadNightly() }
+                                    .controlSize(.small)
+                                    .disabled(!state.canReload)
+                                activity(state.reload)
+                            }
+                        } else if warning.id == "helper-down" {
+                            Button("Show the helper's log") { actions.showHelperLog() }
+                                .controlSize(.small)
                         }
                     }
                 }
@@ -105,6 +146,9 @@ struct MenuView: View {
 
     @ViewBuilder
     private var cardSection: some View {
+        ForEach(Array(state.notices.enumerated()), id: \.offset) { _, notice in
+            wrapped(notice).font(.caption)
+        }
         if state.cards.isEmpty && state.more > 0 {
             Text("Cards are waiting: see them in the dashboard.")
                 .font(.callout)
@@ -139,8 +183,13 @@ struct MenuView: View {
             if !card.why.isEmpty {
                 wrapped(card.why).font(.caption).foregroundStyle(.secondary)
             }
-            Button(open.contains(card.id) ? "Hide details" : "Details") {
-                if open.contains(card.id) { open.remove(card.id) } else { open.insert(card.id) }
+            HStack(spacing: 8) {
+                Button(open.contains(card.id) ? "Hide details" : "Details") {
+                    if open.contains(card.id) { open.remove(card.id) } else { open.insert(card.id) }
+                }
+                Button("Dismiss") { actions.dismiss(card.id) }
+                    .disabled(state.dismissing.contains(card.id)
+                              || state.flows[card.id] == .working)
             }
             .controlSize(.small)
             if open.contains(card.id) {
@@ -166,12 +215,53 @@ struct MenuView: View {
             if !card.consequence.isEmpty {
                 wrapped(card.consequence).font(.caption.italic())
             }
-            Text("Run or dismiss it in the dashboard, or with `hearth cards`.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            runControls(card)
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+    }
+
+    /// Run… asks once more, on a button named for what will happen ("Create reminder"). Esc
+    /// cancels; there is no default button, so Return never runs anything.
+    @ViewBuilder
+    private func runControls(_ card: CardView) -> some View {
+        let phase = state.flows[card.id] ?? .idle
+        switch phase {
+        case .confirming:
+            // Cancel where Run… was, so the rest of a quick double click cancels; the button
+            // that acts names what will happen, and none is the default (Return does nothing).
+            HStack(spacing: 8) {
+                Button("Cancel") { actions.cancelRun(card.id) }
+                    .keyboardShortcut(.cancelAction)
+                Button { actions.confirmRun(card.id) } label: { Text(verbatim: card.verb) }
+                    .disabled(!state.confirmReady.contains(card.id))   // live after a moment
+            }
+            .controlSize(.small)
+            .padding(.top, 2)
+        case .working:
+            HStack(spacing: 6) {
+                Busy()
+                Text("Running…").font(.caption)
+            }
+        default:
+            HStack(spacing: 8) {
+                Button("Run…") { actions.askToRun(card.id) }
+                    .controlSize(.small)
+                    .disabled(state.dismissing.contains(card.id))
+                if case .changed = phase {
+                    wrapped("This card changed since you looked at it: look again.")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if case .expired = phase {
+                    wrapped("That was over two minutes ago: press Run… again.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if case .failed(let why) = phase {
+                    wrapped(why).font(.caption).foregroundStyle(.red)
+                } else if case .done(let what) = phase {
+                    wrapped(what).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.top, 2)
+        }
     }
 
     // --- footer -----------------------------------------------------------------------------
@@ -181,6 +271,7 @@ struct MenuView: View {
             HStack {
                 Button("Open notes") { actions.openNotes() }
                     .disabled(!notesAvailable)
+                Button("Dashboard") { actions.openDashboard() }
                 Button("Show log") { actions.showLog() }
                     .disabled(!state.logAvailable)
                 Spacer()
@@ -224,5 +315,15 @@ struct MenuIcon: View {
         case .attention:
             Image(systemName: "exclamationmark.triangle").accessibilityLabel("Hearth: attention")
         }
+    }
+}
+
+/// Something is under way: an hourglass that pulses (a symbol, so the render tests draw it too).
+struct Busy: View {
+    var body: some View {
+        Image(systemName: "hourglass")
+            .symbolEffect(.pulse)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Working")
     }
 }

@@ -378,16 +378,30 @@ class Runner:
             raise ActionError(_apple_error(proc.stderr, app))
         return proc.stdout.strip()
 
+    # The errors below say what failed in fixed words: an exception's own text would carry the
+    # link, the copied text or the note's name into whatever logs it.
+
     def open_url(self, url: str) -> str:
         if self.dry_run:
             return "dry run: not opened"
-        subprocess.run(["/usr/bin/open", url], check=False, timeout=TIMEOUT)
+        try:
+            subprocess.run(["/usr/bin/open", url], check=False, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise ActionError("the browser did not respond") from None
+        except OSError as e:
+            raise ActionError(f"couldn't open the link ({type(e).__name__})") from None
         return "opened in your browser"
 
     def clipboard(self, text: str) -> str:
         if self.dry_run:
             return "dry run: not copied"
-        subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, check=False, timeout=TIMEOUT)
+        try:
+            subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, check=False,
+                           timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise ActionError("the clipboard did not respond") from None
+        except OSError as e:
+            raise ActionError(f"couldn't copy ({type(e).__name__})") from None
         return "copied to the clipboard"
 
     def write_note(self, name: str, body: str) -> str:
@@ -397,11 +411,15 @@ class Runner:
             raise ActionError("note path escapes the Drafts folder")
         if self.dry_run:
             return f"dry run: would write {path}"
-        root.mkdir(parents=True, exist_ok=True)
-        if path.exists():  # never overwrite
-            path = root / f"{path.stem} ({int(time.time())}).md"
-        path.write_text(body)
-        path.chmod(config.FILE_MODE)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            if path.exists():  # never overwrite
+                path = root / f"{path.stem} ({int(time.time())}).md"
+            path.write_text(body)
+            path.chmod(config.FILE_MODE)
+        except OSError as e:
+            raise ActionError(f"couldn't write the note in {root.parent} "
+                              f"({type(e).__name__})") from None
         return f"saved {path}"
 
 

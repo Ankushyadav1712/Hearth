@@ -1,13 +1,9 @@
 "use strict";
 
-// The token arrives once in the URL, is stored in a strict same-site cookie by the server, and
-// is echoed back as a header so a cross-site page cannot use the cookie on its own.
-const token = new URLSearchParams(location.search).get("t") || readCookie("hearth_token");
-
-function readCookie(name) {
-  const hit = document.cookie.split("; ").find((c) => c.startsWith(name + "="));
-  return hit ? decodeURIComponent(hit.slice(name.length + 1)) : "";
-}
+// The token arrives once in the URL; the server then keeps it in a strict same-site, http-only
+// cookie that this page's requests carry (the page can't read it). The header is sent only
+// while the token is still in the address bar.
+const token = new URLSearchParams(location.search).get("t") || "";
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
@@ -250,11 +246,17 @@ function statusView(state) {
     el("table", {}, el("tbody", {}, sources)));
 }
 
+// Why the last Run now click was refused (busy, a broken config...): shown until the next run
+// starts, so the two-second refresh doesn't replace it with an older run's result.
+let runRefused = "";
+
 $("#run").onclick = async () => {
   $("#run").disabled = true;
   try {
     await api("/api/run", { method: "POST" });
+    runRefused = "";
   } catch (e) {
+    runRefused = e.message;
     $("#run-step").textContent = e.message;
     $("#run").disabled = false;
   }
@@ -263,7 +265,7 @@ $("#run").onclick = async () => {
 async function refreshState() {
   let state;
   try {
-    state = await api("/api/state");
+    state = await api(performance.now() - lastInput < 60000 ? "/api/state?active=1" : "/api/state");
   } catch (e) {
     $("#summary").replaceChildren(el("span", { className: "msg bad", textContent: e.message }));
     return null;
@@ -273,8 +275,14 @@ async function refreshState() {
     el("span", {}, el("b", { textContent: String(state.items.keep) }), " items kept"),
     el("span", {}, el("b", { textContent: String(state.notes) }), " notes"),
     el("span", { textContent: state.cloud.enabled ? "cloud on" : "cloud off" }));
+  if (state.config_error) {
+    $("#summary").append(el("span", { className: "msg bad",
+      textContent: "config.toml has an error: nothing can run until it's fixed" }));
+  }
+  if (state.run.running) runRefused = "";
   $("#run").disabled = state.run.running;
-  $("#run-step").textContent = state.run.error || state.run.step || state.run.summary || "";
+  $("#run-step").textContent = (state.config_error ? "config.toml has an error: " + state.config_error : "")
+    || runRefused || state.run.error || state.run.step || state.run.summary || "";
   $("#run-log").textContent = state.run.lines.join("\n");
   if (activeTab === "status") $("#status").replaceChildren(statusView(state));
   return state;
@@ -283,6 +291,13 @@ async function refreshState() {
 function refreshTab() {
   const loaders = { cards: loadCards, notes: loadNotes, items: loadItems, logs: loadLog, status: () => {} };
   (loaders[activeTab] || (() => {}))();
+}
+
+// The status poll keeps Hearth's helper running only while you're using this page (a key or a
+// click in the last minute): a tab left open doesn't keep it going forever.
+let lastInput = performance.now();     // a clock that never steps back, unlike Date.now()
+for (const kind of ["keydown", "pointerdown", "input"]) {
+  addEventListener(kind, () => { lastInput = performance.now(); }, { capture: true, passive: true });
 }
 
 let wasRunning = false;

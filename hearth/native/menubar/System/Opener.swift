@@ -19,10 +19,17 @@ enum Opener {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 
-    /// Open Hearth's log (a path the app works out itself) in the app for logs, if it is a
-    /// plain file of this user's: never a link or a folder.
+    /// Open one of Hearth's logs (a path the app works out itself) in the app for logs, if it
+    /// is a plain file of this user's: never a link or a folder.
     static func openLog(_ url: URL) {
         guard SafeFile.modified(url) != nil else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    /// Open the dashboard in the browser: the helper's own local address, signed in with its
+    /// token (DashboardInfo only ever makes http://127.0.0.1:<port>/ addresses).
+    static func openDashboard(_ helper: DashboardInfo) {
+        guard let page = helper.page, page.host == DashboardInfo.host else { return }
+        NSWorkspace.shared.open(page)
     }
 }

@@ -18,6 +18,7 @@ struct CardView: Equatable {
     var verb: String
     var details: [Detail]
     var consequence: String
+    var confirm: String               // the digest of exactly what this card will do
 
     struct Detail: Equatable {
         var label: String
@@ -48,6 +49,14 @@ struct MenuState: Equatable {
     var more: Int                     // waiting cards not listed here
     var notes: NotesTarget
     var logAvailable = false          // nightly.log exists
+    var flows: [Int: CardFlow.Phase] = [:]   // Run… and what came of it, per shown card
+    var confirmReady: Set<Int> = []           // confirming, and past the settle time
+    var dismissing: Set<Int> = []
+    var runNow: Activity = .idle
+    var canRunNow = false             // no run going, none being asked for
+    var reload: Activity = .idle
+    var canReload = false             // the nightly job is installed but not loaded
+    var notices: [String] = []        // what the menu did lately
 
     static let maxCards = 20
     static let maxSummary = 4
@@ -55,14 +64,24 @@ struct MenuState: Equatable {
                           "dashboard": "dashboard", "menubar": "menu bar",
                           "ingest": "hearth ingest"]
 
-    static func build(_ load: StatusLoad, live: LiveFacts, paths: Paths, clock: Clock)
-        -> MenuState {
+    static let helperDown = Warning(
+        id: "helper-down", level: "warn",
+        text: "Hearth's helper didn't start, so the menu can't run anything right now.",
+        fix: "If it's switched off in System Settings → General → Login Items & Extensions, "
+            + "switch it on, or run `hearth app install`. Its log may say more.")
+
+    static func build(_ load: StatusLoad, live: LiveFacts, paths: Paths, clock: Clock,
+                      interaction given: Interaction = Interaction()) -> MenuState {
         let now = live.now
+        let interaction = given.current(now: now)
+        let notices = interaction.notices.map(\.text)
         guard case .loaded(var doc) = load else {
-            let warnings = Health.statusProblem(load).map { [$0] } ?? []
+            var warnings = Health.statusProblem(load).map { [$0] } ?? []
+            if interaction.helperDown { warnings.append(helperDown) }
             return MenuState(icon: .attention, count: 0, header: [], summary: [],
                              nextRun: nil, warnings: warnings, cards: [], more: 0,
-                             notes: .none, logAvailable: live.logMtime != nil)
+                             notes: .none, logAvailable: live.logMtime != nil,
+                             notices: notices)
         }
         // Live facts win over the snapshot: a run whose process is gone didn't finish (Hearth
         // would have said so), so it counts as interrupted, as `hearth status` counts it; and the
@@ -80,6 +99,9 @@ struct MenuState: Equatable {
                                      clock: clock)
         if let outdated = Health.appOutdated(published: doc.appSource, mine: live.appHash) {
             warnings.append(outdated)
+        }
+        if interaction.helperDown {
+            warnings = Health.sorted(warnings + [helperDown])
         }
         warnings = warnings.map {
             Warning(id: $0.id, level: $0.level, text: Clean.text($0.text), fix: Clean.text($0.fix))
@@ -139,10 +161,26 @@ struct MenuState: Equatable {
             notes = .none
         }
 
+        let ids = Set(shown.map(\.id))
         return MenuState(icon: icon, count: count, header: header, summary: summary,
                          nextRun: nextRun, warnings: warnings,
                          cards: shown.map { view($0, now: now, clock: clock) }, more: more,
-                         notes: notes, logAvailable: live.logMtime != nil)
+                         notes: notes, logAvailable: live.logMtime != nil,
+                         flows: interaction.flows.filter { ids.contains($0.key) }
+                             .mapValues(\.phase),
+                         confirmReady: Set(interaction.flows.compactMap { id, flow in
+                             guard ids.contains(id),
+                                   case .confirming(_, let since) = flow.phase,
+                                   now - since >= CardFlow.settle else { return nil }
+                             return id
+                         }),
+                         dismissing: interaction.dismissing.intersection(ids),
+                         runNow: interaction.runNow,
+                         canRunNow: doc.active == nil && interaction.runNow != .working,
+                         reload: interaction.reload,
+                         canReload: warnings.contains { $0.id == "job-not-loaded" }
+                             && interaction.reload != .working,
+                         notices: notices)
     }
 
     /// Could this be the notes folder? An absolute path, no "..", and not something Finder
@@ -192,6 +230,6 @@ struct MenuState: Equatable {
         }
         return CardView(id: card.id, title: Clean.text(card.title), why: Clean.text(card.why),
                         verb: Clean.text(card.verb), details: details,
-                        consequence: Clean.text(card.consequence))
+                        consequence: Clean.text(card.consequence), confirm: card.confirm)
     }
 }
