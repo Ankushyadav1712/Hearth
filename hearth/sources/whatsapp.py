@@ -132,8 +132,10 @@ class WhatsAppSource(Source):
             "SELECT DISTINCT ZCHATSESSION FROM ZWAMESSAGE WHERE ZISFROMME = 1")}
         # Linked to a card in Contacts. Not in every version of the database, so it is asked
         # for only where it exists; the Contacts lookup below stands on its own.
+        # Real databases store 0, not NULL, for "no card in Contacts" — on the Mac this was
+        # written for, every one of 512 sessions holds 0 — so IS NOT NULL would mean everyone.
         known = {row[0] for row in conn.execute(
-            "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTABID IS NOT NULL")} \
+            "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTABID > 0")} \
             if "ZCONTACTABID" in columns(conn, "ZWACHATSESSION") else set()
         one_way = set()
         for pk, chat in self._chats(conn).items():
