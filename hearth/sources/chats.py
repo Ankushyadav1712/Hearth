@@ -35,20 +35,42 @@ class Chat:
     is_group: bool
 
 
-def load_cursor(cursor: str | None) -> dict[str, int]:
+def _parsed(cursor: str | None) -> dict:
     if not cursor:
         return {}
     try:
         data = json.loads(cursor)
     except ValueError:
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _whole_numbers(data) -> dict[str, int]:
     if not isinstance(data, dict):
         return {}
     return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
 
 
-def dump_cursor(seen: dict[str, int]) -> str:
-    return json.dumps(seen, sort_keys=True)
+def load_cursor(cursor: str | None) -> dict[str, int]:
+    """How far each chat has been read. A cursor written before there were two maps is that
+    map on its own."""
+    data = _parsed(cursor)
+    return _whole_numbers(data.get("seen", data))
+
+
+def load_since(cursor: str | None) -> dict[str, int]:
+    """The date each chat is read from, settled the first time Hearth could have read it.
+
+    The `days` window says where a chat starts; after that the floor stays where it is. It has
+    to: the window moves on every night, and a chat whose turn comes later — because the run
+    was full, or because it is far down a long backlog — would otherwise find its unread part
+    now behind the window, gone with nothing to say it ever existed.
+    """
+    return _whole_numbers(_parsed(cursor).get("since", {}))
+
+
+def dump_cursor(seen: dict[str, int], since: dict[str, int] | None = None) -> str:
+    return json.dumps({"seen": seen, "since": since or {}}, sort_keys=True)
 
 
 def wanted(chat: Chat, mode: str, include: Iterable[str], exclude: Iterable[str],

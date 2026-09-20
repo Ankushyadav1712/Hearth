@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .. import config
 from .base import Batch, Source, apple_time, probe, to_apple_time
-from .chats import Chat, Message, dump_cursor, load_cursor, wanted, windows
+from .chats import Chat, Message, dump_cursor, load_cursor, load_since, wanted, windows
 from .contacts import Contacts
 from .sqlite_copy import columns, has_table, open_copy
 
@@ -115,18 +115,21 @@ class WhatsAppSource(Source):
             counts = dict(conn.execute(
                 "SELECT ZCHATSESSION, COUNT(*) FROM ZWAMESSAGE WHERE ZMESSAGEDATE > ? "
                 "GROUP BY ZCHATSESSION", (cutoff,)).fetchall())
-            one_way = self._one_way(conn, cutoff)
+            one_way = self._one_way(conn)
         rows = [(c, counts.get(pk, 0),
                  wanted(c, self.mode, self.include, self.exclude, pk in one_way))
                 for pk, c in chats.items()]
         return sorted(rows, key=lambda r: r[1], reverse=True)
 
-    def _one_way(self, conn, cutoff: float) -> set[int]:
+    def _one_way(self, conn) -> set[int]:
         """Chats nothing has ever been sent to from here, whose number isn't in Contacts: the
-        shape a passcode, a bank alert or a delivery notice arrives in."""
+        shape a passcode, a bank alert or a delivery notice arrives in.
+
+        Ever, not "within the window": whether someone is a stranger can't depend on today's
+        date, or a chat you answered last year would quietly become one and stop being read.
+        """
         answered = {row[0] for row in conn.execute(
-            "SELECT DISTINCT ZCHATSESSION FROM ZWAMESSAGE "
-            "WHERE ZISFROMME = 1 AND ZMESSAGEDATE > ?", (cutoff,))}
+            "SELECT DISTINCT ZCHATSESSION FROM ZWAMESSAGE WHERE ZISFROMME = 1")}
         # Linked to a card in Contacts. Not in every version of the database, so it is asked
         # for only where it exists; the Contacts lookup below stands on its own.
         known = {row[0] for row in conn.execute(
@@ -144,6 +147,7 @@ class WhatsAppSource(Source):
     def read(self, cursor: str | None) -> Batch:
         """Cursor is a JSON map of chat jid → last message Z_PK read."""
         seen = load_cursor(cursor)
+        since = load_since(cursor)
         if self.mode == "listed" and not self.include:
             return Batch([], cursor)
         cutoff = to_apple_time(time.time() - self.days * 86400)
@@ -170,7 +174,7 @@ class WhatsAppSource(Source):
                 f"AND COALESCE(m.ZMESSAGETYPE, 0) IN {TEXT_MESSAGE_TYPES}"
                 if "ZMESSAGETYPE" in columns(conn, "ZWAMESSAGE") else ""
             )
-            one_way = self._one_way(conn, cutoff)
+            one_way = self._one_way(conn)
             recent = ({pk: date or 0.0 for pk, date in conn.execute(
                 "SELECT Z_PK, ZLASTMESSAGEDATE FROM ZWACHATSESSION")}
                 if "ZLASTMESSAGEDATE" in columns(conn, "ZWACHATSESSION") else {})
@@ -180,6 +184,11 @@ class WhatsAppSource(Source):
                                    key=lambda kv: -recent.get(kv[0], 0.0)):
                 if not wanted(chat, self.mode, self.include, self.exclude, pk in one_way):
                     continue
+                # Where this chat is read from, settled now even if its turn is later: the
+                # window moves on nightly and would take the unread part with it. It only ever
+                # moves back, so widening `days` still brings in more.
+                floor = min(since.get(chat.key, int(cutoff)), int(cutoff))
+                since[chat.key] = floor
                 if len(items) >= self.limit:
                     waiting += 1              # its turn next run: its cursor is left alone
                     continue
@@ -190,7 +199,7 @@ class WhatsAppSource(Source):
                         WHERE m.ZCHATSESSION = ? AND m.Z_PK > ? AND m.ZMESSAGEDATE > ?
                           {type_filter}
                         ORDER BY m.Z_PK ASC LIMIT {MESSAGES_PER_RUN}""",
-                    (pk, seen.get(chat.key, 0), cutoff),
+                    (pk, seen.get(chat.key, 0), floor),
                 ).fetchall()
                 if len(rows) == MESSAGES_PER_RUN:
                     waiting += 1              # there may be more of this one: read next run
@@ -214,4 +223,4 @@ class WhatsAppSource(Source):
                                         resolve_mentions(r["ZTEXT"], mention_names)))
                 items.extend(windows(self.name, chat, msgs))
         notes = [f"{waiting} chat(s) still to catch up: the next run reads more"] if waiting else []
-        return Batch(items, dump_cursor(seen), notes=notes)
+        return Batch(items, dump_cursor(seen, since), notes=notes)

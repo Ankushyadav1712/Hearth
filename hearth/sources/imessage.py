@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .. import config
 from .base import Batch, Source, apple_time, probe, to_apple_time
-from .chats import Chat, Message, dump_cursor, load_cursor, wanted, windows
+from .chats import Chat, Message, dump_cursor, load_cursor, load_since, wanted, windows
 from .contacts import Contacts
 from .sqlite_copy import open_copy
 
@@ -113,19 +113,23 @@ class IMessageSource(Source):
                    WHERE m.date > ? GROUP BY cmj.chat_id""",
                 (cutoff,),
             ).fetchall())
-            one_way = self._one_way(conn, cutoff)
+            one_way = self._one_way(conn)
         rows = [(c, counts.get(cid, 0),
                  wanted(c, self.mode, self.include, self.exclude, cid in one_way))
                 for cid, c in chats.items()]
         return sorted(rows, key=lambda r: r[1], reverse=True)
 
-    def _one_way(self, conn, cutoff: float) -> set[int]:
+    def _one_way(self, conn) -> set[int]:
         """Chats nothing has ever been sent to from here, from someone not in Contacts: the
-        shape a passcode, a bank alert or a delivery notice arrives in."""
+        shape a passcode, a bank alert or a delivery notice arrives in.
+
+        Ever, not "within the window": whether someone is a stranger can't depend on today's
+        date, or a chat you answered last year would quietly become one and stop being read.
+        """
         answered = {row[0] for row in conn.execute(
             """SELECT DISTINCT cmj.chat_id FROM chat_message_join cmj
                JOIN message m ON m.ROWID = cmj.message_id
-               WHERE m.is_from_me = 1 AND m.date > ?""", (cutoff,))}
+               WHERE m.is_from_me = 1""")}
         one_way = set()
         for cid, chat in self._chats(conn).items():
             if cid in answered or chat.is_group:
@@ -139,6 +143,7 @@ class IMessageSource(Source):
         """Cursor is a JSON map of chat guid → last ROWID read, so chats opted into later
         still get their recent history."""
         seen = load_cursor(cursor)
+        since = load_since(cursor)
         if self.mode == "listed" and not self.include:
             return Batch([], cursor)
         unix_cutoff = time.time() - self.days * 86400
@@ -147,7 +152,7 @@ class IMessageSource(Source):
         with open_copy(self.path) as conn:
             chats = self._chats(conn)
             cutoff = self._date_cutoff(conn, unix_cutoff)
-            one_way = self._one_way(conn, cutoff)
+            one_way = self._one_way(conn)
             last = {row[0]: row[1] or 0 for row in conn.execute(
                 """SELECT cmj.chat_id, MAX(m.date) FROM chat_message_join cmj
                    JOIN message m ON m.ROWID = cmj.message_id GROUP BY cmj.chat_id""")}
@@ -156,6 +161,9 @@ class IMessageSource(Source):
             for cid, chat in sorted(chats.items(), key=lambda kv: -last.get(kv[0], 0)):
                 if not wanted(chat, self.mode, self.include, self.exclude, cid in one_way):
                     continue
+                # Settled the first time this chat could have been read: see chats.load_since.
+                floor = min(since.get(chat.key, int(cutoff)), int(cutoff))
+                since[chat.key] = floor
                 if len(items) >= self.limit:
                     waiting += 1              # its turn next run: its cursor is left alone
                     continue
@@ -168,7 +176,7 @@ class IMessageSource(Source):
                         WHERE cmj.chat_id = ? AND m.ROWID > ? AND m.date > ?
                           AND COALESCE(m.associated_message_type, 0) = 0
                         ORDER BY m.ROWID ASC LIMIT {MESSAGES_PER_RUN}""",
-                    (cid, seen.get(chat.key, 0), cutoff),
+                    (cid, seen.get(chat.key, 0), floor),
                 ).fetchall()
                 if len(rows) == MESSAGES_PER_RUN:
                     waiting += 1              # there may be more of this one: read next run
@@ -186,4 +194,4 @@ class IMessageSource(Source):
                     msgs.append(Message(r["ROWID"], ts, sender, text))
                 items.extend(windows(self.name, chat, msgs))
         notes = [f"{waiting} chat(s) still to catch up: the next run reads more"] if waiting else []
-        return Batch(items, dump_cursor(seen), notes=notes)
+        return Batch(items, dump_cursor(seen, since), notes=notes)

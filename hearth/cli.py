@@ -77,11 +77,17 @@ def cmd_sources(args: argparse.Namespace) -> int:
             state = src.status()
             extra = ""
             if name in ("imessage", "whatsapp") and enabled:
-                n = len(cfg.source(name).include_chats)
-                extra = f"  ({n} chat{'s' if n != 1 else ''} opted in)"
+                source = cfg.source(name)
+                n = len(source.include_chats)
+                extra = ({"listed": f"  ({n} chat{'s' if n != 1 else ''} opted in)",
+                          "all": "  (every conversation bar one-way senders)",
+                          "everything": "  (every chat)"}[source.chats])
+                if source.chats != "listed" and source.exclude_chats:
+                    extra = extra[:-1] + f", {len(source.exclude_chats)} excluded)"
             print(f" {'on ' if enabled else 'off'}  {name:<9} {state}{extra}")
-        print("\nEnable sources in ~/.hearth/config.toml. Chat sources read only the chats you "
-              "list in include_chats (see `hearth sources chats imessage`).")
+        print("\nEnable sources in ~/.hearth/config.toml. A chat source reads the chats you list "
+              'in include_chats, or every conversation with chats = "all" '
+              "(see `hearth sources chats imessage`).")
         return 0
 
     name = args.name

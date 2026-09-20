@@ -494,7 +494,8 @@ def test_imessage_reads_only_opted_in_chats(tmp_path, contacts, ns):
     assert by_chat["Family"].text == "Mom: Grandma's birthday Sunday"
     assert by_chat["Family"].meta["group"] is True
     assert "stranger" not in json.dumps([i.text for i in batch.items])
-    assert json.loads(batch.cursor) == {"iMessage;-;+15551234567": 2, "iMessage;+;chat99": 4}
+    assert json.loads(batch.cursor)["seen"] == {"iMessage;-;+15551234567": 2,
+                                               "iMessage;+;chat99": 4}
 
 
 def test_imessage_no_opt_in_reads_nothing(tmp_path, contacts):
@@ -574,7 +575,8 @@ def test_whatsapp_reads_opted_in_chats_with_names(wa_db):
         "Sam": "Sam: Running late\nMe: no worries",
         "Hiking Crew": "Alex: Trail at 8?\nJo: I'm in\nPriya: Me too",
     }
-    assert json.loads(batch.cursor) == {"15551234567@s.whatsapp.net": 2, "120363@g.us": 6}
+    assert json.loads(batch.cursor)["seen"] == {"15551234567@s.whatsapp.net": 2,
+                                               "120363@g.us": 6}
 
 
 def test_whatsapp_incremental(wa_db):
@@ -776,6 +778,46 @@ def test_a_long_chat_is_read_a_slice_at_a_time(wa_db, monkeypatch):
     second = wa_mode("listed", wa_db, include_chats=["Sam"]).read(first.cursor)
     said = " ".join(i.text for i in first.items + second.items)
     assert "Running late" in said and "no worries" in said   # the oldest first, then the rest
+
+
+def test_a_chat_waiting_its_turn_does_not_fall_out_of_the_window(tmp_path, monkeypatch):
+    """The `days` window moves forward every night. A chat whose turn comes later — because the
+    run was full, or because it sits far down a long backlog — would otherwise find its unread
+    messages behind the window by the time anything read them: gone, with nothing to say they
+    were ever there. Where a chat is read from is settled the first time it could have been."""
+    db = make_whatsapp(
+        tmp_path / "ChatStorage.sqlite",
+        [{"id": 1, "jid": "1@s.whatsapp.net", "name": "Ana"},
+         {"id": 2, "jid": "2@s.whatsapp.net", "name": "Ben"}],
+        [{"id": 1, "chat": 1, "ts": NOW - DAY, "text": "today", "me": True},
+         {"id": 2, "chat": 2, "ts": NOW - 89 * DAY, "text": "days from the edge", "me": True}])
+
+    monkeypatch.setattr(whatsapp.time, "time", lambda: NOW)
+    first = wa_mode("all", db, max_items=1).read(None)      # full after Ana: Ben waits
+    assert {i.meta["chat"] for i in first.items} == {"Ana"} and first.notes
+
+    monkeypatch.setattr(whatsapp.time, "time", lambda: NOW + 5 * DAY)      # five nights later
+    second = wa_mode("all", db, max_items=1).read(first.cursor)
+    assert {i.meta["chat"] for i in second.items} == {"Ben"}   # still read, though 94 days old
+
+
+def test_someone_you_answered_long_ago_is_not_a_stranger(tmp_path):
+    """Whether a chat is one-way can't depend on today's date. A reply from before the window
+    still means this is someone you talk to, so the chat goes on being read."""
+    db = make_whatsapp(
+        tmp_path / "ChatStorage.sqlite",
+        [{"id": 1, "jid": "1@s.whatsapp.net", "name": "Ana"}],
+        [{"id": 1, "chat": 1, "ts": NOW - 400 * DAY, "text": "sure, see you then", "me": True},
+         {"id": 2, "chat": 1, "ts": NOW - DAY, "text": "are you there?"}])
+    assert {i.meta["chat"] for i in wa_mode("all", db).read(None).items} == {"Ana"}
+
+
+def test_a_cursor_written_before_there_were_two_maps_still_works(wa_db):
+    """Older cursors are a plain chat → message-id map, and must go on meaning that."""
+    old = json.dumps({"15551234567@s.whatsapp.net": 99})       # past every message Sam has
+    batch = wa_mode("listed", wa_db, include_chats=["Sam"]).read(old)
+    assert batch.items == []
+    assert json.loads(batch.cursor)["seen"]["15551234567@s.whatsapp.net"] == 99
 
 
 def test_the_chat_list_shows_what_this_mode_would_read(wa_db):

@@ -119,8 +119,12 @@ them, so `"all"` leaves them out; `chats = "everything"` takes them too. A chat 
 
 Widening a chat source, or the `days` window, leaves a backlog. Hearth works through it a slice
 at a time — at most `max_items` conversations and 400 messages per chat each run, busiest chat
-first — and the run summary says how many are still to catch up. Nothing is lost: each chat
-keeps its own place, so the next run picks up where this one stopped. Calendar,
+first — and the run summary says how many are still to catch up. Each chat keeps its own place,
+so the next run picks up where this one stopped, and where a chat *starts* is settled the first
+time Hearth could have read it. That second part matters: the `days` window moves forward every
+night, and a chat waiting its turn would otherwise find its unread messages behind the window
+before anything had read them. Widening `days` later still reaches further back; narrowing it
+doesn't abandon a backlog Hearth had already lined up. Calendar,
 Reminders and Mail are off until you enable them (`hearth config update` adds their sections to
 an older config). Upcoming events and reminders are shown to cards as "upcoming" and "already in
 the calendar", so Hearth suggests preparing for them rather than creating duplicates.
