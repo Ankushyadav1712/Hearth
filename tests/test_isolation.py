@@ -168,3 +168,8 @@ def test_bytecode_left_over_from_other_code_stops_the_run(tmp_path, monkeypatch)
     cached.unlink()
     py_compile.compile(str(module), cfile=str(cached))
     assert conftest.stale_bytecode(["pretend"]) == []
+
+    # An ordinary edit changes the timestamp, so Python throws that cache away by itself and
+    # the run goes ahead: only a cache Python would still use is worth stopping for.
+    module.write_text("def answer():\n    return 'newer and longer'\n")
+    assert conftest.stale_bytecode(["pretend"]) == []

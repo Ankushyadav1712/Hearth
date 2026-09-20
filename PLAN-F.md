@@ -2,7 +2,8 @@
 
 > A small native menu-bar app. At a glance it shows whether Hearth is running and what is waiting. It lets you act on cards without a terminal. The app itself holds no macOS permission.
 
-Status: **approved 2026-09-19; F1, F2 and F3 merged; F4 in progress** · Base: `main` @ 110ddbb
+Status: **done: F1-F4 merged, plus two follow-ups — cards macOS blocked stay waiting (#24), and
+"may have run" reaching every path (#25)** · Base: `main` @ 110ddbb
 The plan builds on the "daily-use" design. Two of the three reviewers preferred it, and it had the highest combined score. Ideas from the other two designs are added, and every flaw the reviews found is fixed. Items marked **(unverified)** have not been checked on this Mac.
 
 ---

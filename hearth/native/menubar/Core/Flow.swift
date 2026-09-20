@@ -73,7 +73,9 @@ struct CardFlow: Equatable {
         case .answered(let response) where response.changed:
             phase = .changed
         case .answered(let response):
-            phase = .failed(Clean.text(response.error ?? "It didn't run (\(response.status))."))
+            let fallback = response.maybeRan ? "It may have run (\(response.status))."
+                                             : "It didn't run (\(response.status))."
+            phase = .failed(Clean.text(response.error ?? fallback))
         }
     }
 }
@@ -171,11 +173,12 @@ struct Interaction: Equatable {
                            stillWaiting: Bool, now: Double) {
         heard(result, now: now)
         flows[id]?.finished(result)
-        if stillWaiting && result != .noAnswer { return }     // it's said on the card itself
+        if stillWaiting && !result.mayHaveRun { return }      // it's said on the card itself
         switch flows[id]?.phase {
         case .done(let what)?:
             note("\(name): \(what)", now: now)
-        case .failed(let why)? where result == .noAnswer:
+        case .failed(let why)? where result.mayHaveRun:
+            // It may already be there: the line says so, and never "didn't run".
             note("\(name): \(why)", now: now)
         case .failed(let why)?:
             note("\(name) didn't run: \(why)", now: now)

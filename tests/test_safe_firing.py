@@ -199,6 +199,45 @@ def test_an_action_that_never_answered_is_marked_as_maybe_run(store, tmp_path, m
     assert card["status"] == "failed" and card["result"].startswith(cards.MAYBE_RAN)
 
 
+def test_a_draft_that_goes_through_the_browser_may_also_have_run(store, tmp_path, monkeypatch):
+    """`open` hands the link to macOS and waits: when it doesn't come back the compose window
+    may be up already, so this is the same "may have run" as an app that never answered."""
+    card_id = seed(store, action="draft_email", fp="b",
+                   params={"to": ["a@example.com"], "subject": "Hello", "body": "Hi there"})
+
+    def timeout(args, **kw):
+        raise subprocess.TimeoutExpired(args, actions.TIMEOUT)
+    monkeypatch.setattr(actions.subprocess, "run", timeout)
+    with pytest.raises(actions.Uncertain):
+        cards.fire(store, card_id, actions.Runner(kb_dir=tmp_path, email="gmail"))
+    card = store.get_card(card_id)
+    assert card["status"] == "failed" and card["result"].startswith(cards.MAYBE_RAN)
+
+
+@pytest.mark.parametrize("step, args", [("open_url", ("https://example.com",)),
+                                        ("clipboard", ("some text",))])
+def test_a_step_that_never_answered_may_have_run_but_one_that_could_not_start_did_not(
+        step, args, tmp_path, monkeypatch):
+    """The question is only whether anything can have happened: pbcopy that never answered may
+    have replaced the clipboard already; one that wouldn't start did nothing."""
+    runner = actions.Runner(kb_dir=tmp_path)
+
+    def timeout(a, **kw):
+        raise subprocess.TimeoutExpired(a, actions.TIMEOUT)
+
+    def wont_start(a, **kw):
+        raise OSError("no such program")
+
+    monkeypatch.setattr(actions.subprocess, "run", timeout)
+    with pytest.raises(actions.Uncertain):
+        getattr(runner, step)(*args)
+
+    monkeypatch.setattr(actions.subprocess, "run", wont_start)
+    with pytest.raises(actions.ActionError) as plain:
+        getattr(runner, step)(*args)
+    assert not isinstance(plain.value, actions.Uncertain)
+
+
 # --- the confirmation -----------------------------------------------------------------------
 
 def test_the_digest_follows_the_card_and_the_email_route(store):

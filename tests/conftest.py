@@ -47,13 +47,29 @@ def same_code(a, b) -> bool:
     return type(a) is type(b) and a == b
 
 
-def stale_bytecode(folders=("hearth", "tests")):
-    """Files whose cached bytecode is no longer the file's own code.
+def would_be_used(cached: bytes, source: Path) -> bool:
+    """Would Python run this .pyc as it stands, rather than compiling the file again?
 
-    Python reuses a .pyc when the source's timestamp and size still match the ones recorded in
+    It would if the timestamp and size recorded in it still match the file (an ordinary edit
+    changes both, so the usual stale cache is simply thrown away), or if the cache says the
+    source's hash is not to be checked.
+    """
+    if cached[:4] != importlib.util.MAGIC_NUMBER:
+        return False                            # another Python's cache: this run won't use it
+    hash_based, checked = bool(cached[4] & 0b1), bool(cached[4] & 0b10)
+    if hash_based:
+        return not checked                      # checked: Python compares the hash itself
+    stat = source.stat()
+    return cached[8:16] == (int(stat.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little") \
+        + (stat.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def stale_bytecode(folders=("hearth", "tests")):
+    """Files whose cached bytecode would be run although it is no longer the file's own code.
+
+    Python reuses a .pyc while the source's timestamp and size still match the ones recorded in
     it, so a change that keeps both (one word swapped for another of the same length, say)
-    leaves the old bytecode in place: the tests would then check code that is not in any file.
-    Returns the sources that disagree with their cache, newest problem first.
+    leaves the old bytecode in place: the tests would then check code that is in no file.
     """
     wrong = []
     for folder in folders:
@@ -63,8 +79,8 @@ def stale_bytecode(folders=("hearth", "tests")):
                 continue
             try:
                 raw = cached.read_bytes()
-                if raw[:4] != importlib.util.MAGIC_NUMBER:
-                    continue                    # another Python's cache: this run won't use it
+                if not would_be_used(raw, source):
+                    continue
                 # Compiled the way importlib compiles it, so only a stale cache differs.
                 fresh = compile(source.read_bytes(), str(source), "exec", dont_inherit=True)
                 same = same_code(marshal.loads(raw[16:]), fresh)

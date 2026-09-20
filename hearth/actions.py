@@ -407,7 +407,9 @@ class Runner:
         try:
             subprocess.run(["/usr/bin/open", url], check=False, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
-            raise ActionError("the browser did not respond") from None
+            # `open` hands the link to macOS and waits: the page may be up already, so this is
+            # the same "may have run" as an app that never answered, not a plain failure.
+            raise Uncertain("the browser did not respond") from None
         except OSError as e:
             raise ActionError(f"couldn't open the link ({type(e).__name__})") from None
         return "opened in your browser"
@@ -419,7 +421,7 @@ class Runner:
             subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, check=False,
                            timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
-            raise ActionError("the clipboard did not respond") from None
+            raise Uncertain("the clipboard did not respond") from None
         except OSError as e:
             raise ActionError(f"couldn't copy ({type(e).__name__})") from None
         return "copied to the clipboard"

@@ -208,8 +208,8 @@ unaffected, because they control no other app.
 
 Only a refusal *before* the app has done anything counts as "nothing ran": each script says when
 the app first answers it, so a failure after that (the reminder exists, setting its due date
-fails) is recorded as "may have run". So is an action that never answered, and one stopped by a
-Ctrl-C. Those cards are marked failed and say to check the app; `hearth cards --failed` lists
+fails) is recorded as "may have run". So is an action that never answered — an app, the browser
+opening a Gmail draft, the clipboard — and one stopped by a Ctrl-C. Those cards are marked failed and say to check the app; `hearth cards --failed` lists
 them, and `hearth cards retry <id>` puts one back once you've fixed the cause, asking first if
 it may already have happened.
 

@@ -118,15 +118,18 @@ struct HelperResponse: Equatable {
     var changed: Bool
     var result: String?
     var pid: Int?
+    /// The action got as far as the app before it failed, so it may already be there.
+    var maybeRan: Bool
 
     init(status: Int, ok: Bool, error: String? = nil, changed: Bool = false, result: String? = nil,
-         pid: Int? = nil) {
+         pid: Int? = nil, maybeRan: Bool = false) {
         self.status = status
         self.ok = ok
         self.error = error
         self.changed = changed
         self.result = result
         self.pid = pid
+        self.maybeRan = maybeRan
     }
 
     /// Only the helper's own "ok": true is a success: any other page, even a 200, is not.
@@ -135,7 +138,8 @@ struct HelperResponse: Equatable {
         self.init(status: status, ok: status == 200 && json["ok"].bool == true,
                   error: json["error"].string ?? json["detail"].string,
                   changed: status == 409 && json["changed"].bool == true,
-                  result: json["result"].string, pid: json["pid"].int)
+                  result: json["result"].string, pid: json["pid"].int,
+                  maybeRan: !(status == 200) && json["maybe_ran"].bool == true)
     }
 }
 
@@ -143,4 +147,14 @@ enum HelperResult: Equatable {
     case answered(HelperResponse)
     case helperDown                  // not reached: nothing was sent
     case noAnswer                    // sent, but no answer came: it may have been done
+
+    /// Whatever went wrong, the action may already have happened: no answer came back, or the
+    /// helper said the app had answered before it failed. Never say "didn't run" about these.
+    var mayHaveRun: Bool {
+        switch self {
+        case .helperDown: return false
+        case .noAnswer: return true
+        case .answered(let response): return response.maybeRan
+        }
+    }
 }
