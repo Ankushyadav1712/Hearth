@@ -442,12 +442,15 @@ class Store:
             cur = self.conn.execute(sql, args)
         return cur.rowcount == 1
 
-    def retry_card(self, card_id: int) -> bool:
-        """Put a card that failed back in the waiting list (after fixing what stopped it)."""
+    def retry_card(self, card_id: int, expires_at: float) -> bool:
+        """Put a card that failed back in the waiting list (after fixing what stopped it),
+        with at least `expires_at` to live: a card that failed days ago would otherwise be
+        swept away as expired the moment it went back."""
         with self.tx():
             cur = self.conn.execute(
-                "UPDATE cards SET status='pending', claimed_at=NULL, result=NULL "
-                "WHERE id=? AND status='failed'", (card_id,))
+                "UPDATE cards SET status='pending', claimed_at=NULL, result=NULL, "
+                "expires_at=MAX(COALESCE(expires_at, 0), ?) WHERE id=? AND status='failed'",
+                (expires_at, card_id))
         return cur.rowcount == 1
 
     def release_card(self, card_id: int) -> None:

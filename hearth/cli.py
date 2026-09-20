@@ -271,7 +271,8 @@ def _show_card(card: dict, detail: bool = False, runner=None) -> None:
     if detail and card["sources"]:
         print(f"      from: {', '.join(card['sources'])}")
     if card["result"]:
-        print(f"      result: {card['result']}")
+        label = "failed" if card["status"] == "failed" else "result"
+        print(f"      {label}: {actions.clean_text(str(card['result']))}")
 
 
 def cmd_cards(args: argparse.Namespace) -> int:
@@ -310,7 +311,9 @@ def cmd_cards(args: argparse.Namespace) -> int:
             print(f"{len(failed)} card(s) failed. `hearth cards retry <id>` puts one back.\n")
             for card in failed:
                 _show_card(card)
-                print(f"      failed: {card['result'] or 'no reason recorded'}\n")
+                if str(card["result"] or "").startswith(cards.MAYBE_RAN):
+                    print("      check the app: this one may already have run")
+                print()
             return 0
 
         if args.action == "list":
@@ -337,16 +340,25 @@ def cmd_cards(args: argparse.Namespace) -> int:
             return 0
 
         if args.action == "retry":
-            # A card that failed (macOS refused a permission, an app wasn't running...) goes
-            # back to the waiting list, to be looked at and fired again.
-            if not store.retry_card(args.id):
+            # A card that failed (an app wasn't running, a permission was refused...) goes back
+            # to the waiting list, to be looked at and fired again.
+            if card["status"] != "failed":
                 print(f"Card {args.id} is {card['status']}, not failed: only a card that "
                       "failed can be put back.", file=sys.stderr)
                 return 1
+            if str(card["result"] or "").startswith(cards.MAYBE_RAN) and not args.yes:
+                print(f"Card {args.id} may already have run: {card['result']}\n"
+                      "Check the app first. If it didn't happen, put it back with "
+                      f"`hearth cards retry {args.id} --yes`.", file=sys.stderr)
+                return 1
+            store.retry_card(args.id, time.time() + cards.EXPIRY_DAYS * 86400)
             status.refresh(cfg, store)
+            fresh = store.get_card(args.id)
+            if fresh["status"] != "pending":
+                print(f"Card {args.id} is {fresh['status']}, not waiting.", file=sys.stderr)
+                return 1
             print(f"Card {args.id} is waiting again.")
-            _show_card(store.get_card(args.id), detail=True,
-                       runner=actions.Runner.from_config(cfg))
+            _show_card(fresh, detail=True, runner=actions.Runner.from_config(cfg))
             return 0
 
         if args.action == "dismiss":
@@ -376,7 +388,7 @@ def cmd_cards(args: argparse.Namespace) -> int:
             return 0
 
         # fire: what runs is exactly what was shown here, or nothing
-        runner = actions.Runner.from_config(cfg, dry_run=args.dry_run)
+        runner = actions.Runner.from_config(cfg, dry_run=args.dry_run, interactive=True)
         _show_card(card, detail=True, runner=runner)
         shown = cards.confirm_digest(card, runner)
         if not args.yes:

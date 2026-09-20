@@ -32,6 +32,9 @@ import idna
 from . import config
 
 TIMEOUT = 30
+# Logged by every script as soon as the app has answered once: after that, a refusal or an
+# error can no longer mean "nothing happened".
+REACHED = "hearth:reached"
 MAX_TEXT = 4000
 MAX_LIST = 10
 
@@ -41,9 +44,15 @@ class ActionError(ValueError):
 
 
 class Blocked(ActionError):
-    """macOS wouldn't let this Hearth control the app (Reminders, Calendar, Mail). Nothing ran,
-    and the card is left as it was: Automation permission belongs to whatever started Hearth,
-    so the same card usually runs from a terminal, where that permission is the terminal's."""
+    """macOS wouldn't let this Hearth control the app (Reminders, Calendar, Mail), before it
+    had done anything. The card is left exactly as it was: Automation permission belongs to
+    whatever started Hearth, so the same card usually runs from a terminal, where that
+    permission is the terminal's."""
+
+
+class Uncertain(ActionError):
+    """It may have run: the app was asked and never answered (a timeout). The card is marked
+    failed, and putting it back asks for confirmation, because the action may have happened."""
 
 
 # --- parameter schema -----------------------------------------------------------------------
@@ -359,16 +368,19 @@ class Runner:
     """Runs the side effects. Injectable so tests never touch real apps."""
 
     def __init__(self, kb_dir: Path | None = None, dry_run: bool = False,
-                 email: str = "mail", gmail_account: str = ""):
+                 email: str = "mail", gmail_account: str = "", interactive: bool = False):
         self.kb_dir = kb_dir
         self.dry_run = dry_run
         self.email = email
         self.gmail_account = gmail_account
+        # True when a person is at a terminal: what to do about a permission differs there.
+        self.interactive = interactive
 
     @classmethod
-    def from_config(cls, cfg: config.Config, dry_run: bool = False) -> "Runner":
+    def from_config(cls, cfg: config.Config, dry_run: bool = False,
+                    interactive: bool = False) -> "Runner":
         return cls(kb_dir=cfg.kb_dir, dry_run=dry_run, email=cfg.actions.email,
-                   gmail_account=cfg.actions.gmail_account)
+                   gmail_account=cfg.actions.gmail_account, interactive=interactive)
 
     def osascript(self, script: str, args: list[str], app: str = "the app") -> str:
         if self.dry_run:
@@ -379,9 +391,9 @@ class Runner:
         except FileNotFoundError as e:  # pragma: no cover - macOS only
             raise ActionError("osascript not available (macOS only)") from e
         except subprocess.TimeoutExpired as e:
-            raise ActionError("the app did not respond") from e
+            raise Uncertain("the app did not respond") from e
         if proc.returncode != 0:
-            message, blocked = _apple_error(proc.stderr, app)
+            message, blocked = _apple_error(proc.stderr, app, interactive=self.interactive)
             raise (Blocked if blocked else ActionError)(message)
         return proc.stdout.strip()
 
@@ -430,25 +442,32 @@ class Runner:
         return f"saved {path}"
 
 
-def _apple_error(stderr: str, app: str = "the app") -> tuple[str, bool]:
-    """What to tell the user, and whether macOS refused the permission (so nothing ran)."""
-    import os
+# macOS refusing the Automation permission, by error code (and the words it uses when there is
+# no code). Never by loose words: an app quotes the card's own text back in its errors.
+DENIED = re.compile(r"\(-174[34]\)|\(-1719\)|not authorized to send apple events", re.I)
 
-    text = " ".join(stderr.split())
-    if "-1743" in text or "not allowed" in text.lower():
-        from .sources.base import fda_app
 
+def _apple_error(stderr: str, app: str = "the app", interactive: bool = False) -> tuple[str, bool]:
+    """What to tell the user, and whether macOS refused before anything could happen."""
+    from .sources.base import fda_app
+
+    reached = REACHED in (stderr or "")
+    text = " ".join((stderr or "").replace(REACHED, "").split())
+    if DENIED.search(text) and not reached:
         # Permission belongs to whatever started Hearth: a terminal, or under launchd (the
         # nightly job, the menu bar's helper) the Python app itself. macOS often won't even
         # offer the choice for the latter: there is then nothing to switch on in Settings, and
         # the way through is a terminal, whose own permission covers it.
-        if os.environ.get("TERM_PROGRAM"):
+        if interactive:
             return (f"macOS blocked this. Allow {fda_app()} to control {app} in System Settings "
                     "→ Privacy & Security → Automation, then try again.", True)
         return (f"macOS won't let Hearth's background helper control {app}. Run this one in a "
                 "terminal instead, where your terminal's own permission covers it "
                 f"(or allow {fda_app()} under System Settings → Privacy & Security → "
                 "Automation, if it's listed there).", True)
+    if DENIED.search(text):
+        # It had already answered once, so something may have been made before it stopped.
+        return (f"{app} stopped part-way: check it before trying again ({text[:120]})", False)
     return (text[:200] or "the app reported an error", False)
 
 
@@ -458,6 +477,8 @@ on run argv
     set theNotes to item 2 of argv
     set hasDue to item 3 of argv
     tell application "Reminders"
+        set _reached to name       -- the first Apple Event: macOS decides here
+        log "hearth:reached"      -- from here on, something may have happened
         set newReminder to make new reminder with properties {name:theTitle}
         if theNotes is not "" then set body of newReminder to theNotes
         if hasDue is "1" then
@@ -490,6 +511,8 @@ on run argv
     set seconds of startDate to 0
     set endDate to startDate + (item 8 of argv as integer) * minutes
     tell application "Calendar"
+        set _reached to name       -- the first Apple Event: macOS decides here
+        log "hearth:reached"      -- from here on, something may have happened
         set theCalendar to missing value
         repeat with c in calendars
             try
@@ -514,6 +537,8 @@ on run argv
     set theSubject to item 1 of argv
     set theBody to item 2 of argv
     tell application "Mail"
+        set _reached to name       -- the first Apple Event: macOS decides here
+        log "hearth:reached"      -- from here on, something may have happened
         set draft to make new outgoing message with properties {subject:theSubject, content:theBody, visible:true}
         repeat with i from 3 to (count of argv)
             tell draft to make new to recipient at end of to recipients with properties {address:(item i of argv)}

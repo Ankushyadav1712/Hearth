@@ -2547,6 +2547,72 @@ def test_the_dashboard_and_menu_say_a_blocked_card_is_still_waiting(hearth_home,
     assert f"fire card={card} blocked" in capsys.readouterr().out
 
 
+def test_retry_gives_an_old_card_a_fresh_lease(hearth_home, tmp_path):
+    from hearth import cards
+
+    with Store() as store:
+        card = store.add_card(title="Book the dentist", why="w", action_type="create_reminder",
+                              params={"title": "Book the dentist"}, sources=[], fingerprint="old",
+                              expires_at=time.time() - 86400)      # it failed days ago
+
+        class Broken(actions.Runner):
+            def osascript(self, script, args, app="the app"):
+                raise actions.ActionError("Reminders isn't running")
+        with pytest.raises(actions.ActionError):
+            cards.fire(store, card, Broken(kb_dir=tmp_path))
+    assert cli.main(["cards", "retry", str(card)]) == 0
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"       # not swept away as expired
+        assert [c["id"] for c in store.list_cards("pending")] == [card]
+    assert [c["id"] for c in json.loads(status.status_path().read_text())["cards"]] == [card]
+
+
+def test_a_card_that_may_have_run_is_not_put_back_without_a_word(hearth_home, tmp_path,
+                                                                 monkeypatch, capsys):
+    from hearth import cards
+
+    with Store() as store:
+        card = reminder_card(store)
+
+        def timeout(args, **kw):
+            raise subprocess.TimeoutExpired(args, actions.TIMEOUT)
+        monkeypatch.setattr(actions.subprocess, "run", timeout)
+        with pytest.raises(actions.Uncertain):
+            cards.fire(store, card, actions.Runner(kb_dir=tmp_path))
+    assert cli.main(["cards", "list", "--failed"]) == 0
+    listed = capsys.readouterr().out
+    assert "may already have run" in listed
+    assert listed.count("did not respond") == 1          # said once, not twice
+    assert cli.main(["cards", "retry", str(card)]) == 1
+    assert "Check the app first" in capsys.readouterr().err
+    with Store() as store:
+        assert store.get_card(card)["status"] == "failed"
+    assert cli.main(["cards", "retry", str(card), "--yes"]) == 0
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"
+
+
+def test_the_terminal_is_told_what_to_do_without_being_sent_to_a_terminal(hearth_home, tmp_path,
+                                                                          monkeypatch, capsys):
+    from hearth import cards
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)       # a plain shell, no terminal hints
+    with Store() as store:
+        card = reminder_card(store)
+
+    def refused(args, **kw):
+        return subprocess.CompletedProcess(args, 1, "", "execution error: Not authorized (-1743)")
+    monkeypatch.setattr(actions.subprocess, "run", refused)
+    assert cli.main(["cards", "fire", str(card), "--yes"]) == 1
+    said = capsys.readouterr().err
+    assert "Allow" in said and "Automation" in said
+    assert "Run this one in a terminal" not in said     # you are at one
+    assert "still waiting" not in said                  # and it says so its own way
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"
+    del cards
+
+
 def test_hearth_cards_retry_puts_a_failed_card_back(hearth_home, tmp_path, monkeypatch, capsys):
     from hearth import cards
 

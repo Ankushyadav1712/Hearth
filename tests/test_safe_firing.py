@@ -2,6 +2,7 @@
 user saw, one fire per card, and the status file following every card change."""
 
 import json
+import subprocess
 import threading
 import time
 
@@ -116,14 +117,75 @@ def test_a_gmail_draft_says_it_travels_to_google():
 
 def test_automation_errors_say_what_to_do_about_them(monkeypatch):
     monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
-    text, blocked = actions._apple_error("execution error: Not authorized (-1743)", "Reminders")
+    text, blocked = actions._apple_error("execution error: Not authorized (-1743)", "Reminders",
+                                         interactive=True)
     assert blocked and "iTerm" in text and "control Reminders" in text
-    monkeypatch.delenv("TERM_PROGRAM")                  # as under launchd (the menu's helper)
-    text, blocked = actions._apple_error("(-1743)", "Calendar")
+    monkeypatch.delenv("TERM_PROGRAM")
+    text, blocked = actions._apple_error("(-1743)", "Calendar")      # the menu bar's helper
     assert blocked and "Run this one in a terminal" in text and "control Calendar" in text
     assert "the Python app at" in text                  # in case macOS does list it
     text, blocked = actions._apple_error("execution error: it went wrong (-42)", "Mail")
     assert not blocked and "it went wrong" in text
+
+
+def fake_osascript(monkeypatch, stderr, code=1):
+    """Stand in for the real osascript: no app is ever contacted."""
+    def run(args, **kw):
+        assert args[0] == "/usr/bin/osascript"
+        return subprocess.CompletedProcess(args, code, "created", stderr)
+    monkeypatch.setattr(actions.subprocess, "run", run)
+
+
+@pytest.mark.parametrize("stderr, blocked", [
+    ("execution error: Not authorized to send Apple events to Reminders. (-1743)", True),
+    ("execution error: Not authorized to send Apple events to Reminders.", True),
+    ("execution error: osascript is not allowed assistive access. (-1719)", True),
+    # The app answered first: whatever went wrong after that, something may have happened.
+    (f"{actions.REACHED}\nexecution error: Not authorized (-1743)", False),
+    # An app quoting the card's own words back is not a permission problem.
+    ('execution error: Reminders got an error: Can\'t set body of reminder 1 to '
+     '"Ask HR why overtime is not allowed". (-10006)', False),
+    ("execution error: Reminders got an error: AppleEvent timed out. (-1712)", False),
+])
+def test_only_a_refusal_before_anything_happened_counts_as_blocked(monkeypatch, stderr, blocked):
+    fake_osascript(monkeypatch, stderr)
+    with pytest.raises(actions.ActionError) as refused:
+        actions.Runner().osascript("script", ["x"], app="Reminders")
+    assert isinstance(refused.value, actions.Blocked) is blocked
+
+
+def test_every_script_says_when_the_app_has_answered():
+    for name in ("REMINDER_SCRIPT", "EVENT_SCRIPT", "MAIL_DRAFT_SCRIPT"):
+        script = getattr(actions, name)
+        assert f'log "{actions.REACHED}"' in script, name
+        # ...before it is asked to make anything.
+        assert script.index(actions.REACHED) < script.index("make new"), name
+
+
+def test_a_refused_card_stays_waiting_but_a_half_done_one_does_not(store, tmp_path, monkeypatch):
+    refused = seed(store, action="create_reminder", params={"title": "Dentist"}, fp="a")
+    part_way = seed(store, action="create_reminder", params={"title": "Dentist again"}, fp="b")
+    fake_osascript(monkeypatch, "execution error: Not authorized (-1743)")
+    with pytest.raises(actions.Blocked):
+        cards.fire(store, refused, actions.Runner(kb_dir=tmp_path))
+    assert store.get_card(refused)["status"] == "pending"
+    fake_osascript(monkeypatch, f"{actions.REACHED}\nexecution error: Not authorized (-1743)")
+    with pytest.raises(actions.ActionError) as failed:
+        cards.fire(store, part_way, actions.Runner(kb_dir=tmp_path))
+    assert not isinstance(failed.value, actions.Blocked)
+    assert store.get_card(part_way)["status"] == "failed"      # never offered again by itself
+
+
+def test_an_action_that_never_answered_is_marked_as_maybe_run(store, tmp_path, monkeypatch):
+    card_id = seed(store, action="create_reminder", params={"title": "Dentist"}, fp="a")
+
+    def timeout(args, **kw):
+        raise subprocess.TimeoutExpired(args, actions.TIMEOUT)
+    monkeypatch.setattr(actions.subprocess, "run", timeout)
+    with pytest.raises(actions.Uncertain):
+        cards.fire(store, card_id, actions.Runner(kb_dir=tmp_path))
+    card = store.get_card(card_id)
+    assert card["status"] == "failed" and card["result"].startswith(cards.MAYBE_RAN)
 
 
 # --- the confirmation -----------------------------------------------------------------------

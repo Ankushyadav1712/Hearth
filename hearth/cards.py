@@ -254,7 +254,8 @@ class Changed(NotFireable):
     the confirmation is too old. Nothing ran."""
 
 
-CONFIRM_TTL = 120            # seconds a confirmation from the menu bar stays good
+CONFIRM_TTL = 120
+MAYBE_RAN = "may have run:"      # a failure that could have left something behind            # seconds a confirmation from the menu bar stays good
 STUCK_AFTER = 600            # a card claimed this long ago and never finished can be dismissed
 
 
@@ -316,8 +317,14 @@ def fire(store: Store, card_id: int, runner: actions.Runner | None = None, *,
             # can be run instead.
             store.release_card(card_id)
             store.log_audit(card_id, card["action_type"], card["params"], f"blocked: {e}")
-            raise actions.Blocked(f"{e} This card is still waiting: "
-                                  f"`hearth cards fire {card_id}`.") from None
+            where = "" if getattr(runner, "interactive", False) else (
+                f" This card is still waiting: `hearth cards fire {card_id}`.")
+            raise actions.Blocked(f"{e}{where}") from None
+        except actions.Uncertain as e:
+            # It may have run: the card is marked so, and putting it back asks first.
+            store.finish_card(card_id, "failed", f"{MAYBE_RAN} {e}")
+            store.log_audit(card_id, card["action_type"], card["params"], f"{MAYBE_RAN} {e}")
+            raise
         except actions.ActionError as e:
             store.finish_card(card_id, "failed", str(e))
             store.log_audit(card_id, card["action_type"], card["params"], f"failed: {e}")
