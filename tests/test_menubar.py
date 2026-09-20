@@ -2648,13 +2648,19 @@ def test_the_menu_says_what_came_of_a_card_in_the_right_place(harness):
          "body": '{"ok": false, "error": "Reminders isn\'t running"}'},
         {"name": "Notes", "still_waiting": False, "status": 200,
          "body": '{"ok": true, "result": "saved"}'},
+        {"name": "Dentist", "still_waiting": False, "status": 400,
+         "body": '{"ok": false, "maybe_ran": true, "error": "It may have run: Reminders '
+                 'stopped part-way."}'},
         {"name": "Dentist", "still_waiting": True, "lost": True},
         {"name": "Dentist", "still_waiting": True, "down": True}])
-    blocked, failed, done, lost, down = got
+    blocked, failed, done, maybe, lost, down = got
     assert blocked["phase"] == "failed" and blocked["notices"] == []      # said on the card
     assert failed["phase"] == "gone" and failed["notices"] == ["Dentist didn't run: Reminders "
                                                                "isn't running"]
     assert done["notices"] == ["Notes: saved"] and done["phase"] == "gone"
+    # Never "didn't run" about something that may have: the reminder may already be there.
+    assert maybe["phase"] == "gone" and maybe["notices"] == ["Dentist: It may have run: "
+                                                             "Reminders stopped part-way."]
     assert lost["phase"] == "gone" and "may have run" in lost["notices"][0]
     assert down["phase"] == "failed" and down["helper_down"] is True      # nothing was sent
 
@@ -2689,6 +2695,31 @@ def test_an_action_that_may_have_run_says_so_everywhere(hearth_home, tmp_path, m
     assert answered.json()["error"].startswith("It may have run")
     with Store() as store:
         assert store.get_card(card)["status"] == "failed"
+
+
+def test_a_card_that_stopped_part_way_tells_the_menu_so_too(hearth_home, tmp_path, monkeypatch):
+    """Anything else going wrong mid-action (not an ActionError) leaves the card marked as
+    maybe-run: the helper's answer has to say the same, or the menu would call it a failure."""
+    from hearth import cards
+
+    with Store() as store:
+        card = reminder_card(store)
+
+    class Stops(actions.Runner):
+        def osascript(self, script, args, app="the app"):
+            raise RuntimeError("something else entirely")
+
+    monkeypatch.setattr(actions.Runner, "from_config",
+                        classmethod(lambda cls, cfg, dry_run=False, **kw: Stops(kb_dir=tmp_path)))
+    client = web_client(config.load())
+    auth = {"x-hearth-token": TOKEN32}
+    shown = client.get("/api/cards", headers=auth).json()[0]["confirm"]
+    answered = client.post(f"/api/cards/{card}/fire?expect={shown}", headers=auth)
+    assert answered.status_code == 500 and answered.json()["maybe_ran"] is True
+    assert answered.json()["error"].startswith("It may have run")
+    assert "something else entirely" not in answered.text          # fixed words only
+    with Store() as store:
+        assert store.get_card(card)["result"].startswith(cards.MAYBE_RAN)
 
 
 def test_a_blocked_card_keeps_its_place_even_if_its_week_ran_out(hearth_home, tmp_path,

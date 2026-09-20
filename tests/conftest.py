@@ -14,6 +14,7 @@ so the net here is wide (the rules are in tests/guard/hearth_test_guard.py):
 - an attempt fails the test at teardown even if the error was swallowed or happened in a child.
 """
 
+import ast
 import importlib.util
 import marshal
 import os
@@ -22,6 +23,11 @@ from pathlib import Path
 from types import CodeType
 
 import pytest
+
+try:
+    from _pytest.assertion.rewrite import PYTEST_TAG
+except ImportError:                             # a pytest that names its caches differently
+    PYTEST_TAG = None
 
 GUARD_DIR = Path(__file__).with_name("guard")
 REPO = Path(__file__).resolve().parent.parent
@@ -47,31 +53,72 @@ def same_code(a, b) -> bool:
     return type(a) is type(b) and a == b
 
 
-def stale_bytecode(folders=("hearth", "tests")):
-    """Files whose cached bytecode is no longer the file's own code.
+def would_be_used(cached: bytes, source: Path) -> bool:
+    """Would Python run this .pyc as it stands, rather than compiling the file again?
 
-    Python reuses a .pyc when the source's timestamp and size still match the ones recorded in
+    It would if the timestamp and size recorded in it still match the file (an ordinary edit
+    changes both, so the usual stale cache is simply thrown away), or if the cache says the
+    source's hash is not to be checked.
+    """
+    if cached[:4] != importlib.util.MAGIC_NUMBER:
+        return False                            # another Python's cache: this run won't use it
+    hash_based, checked = bool(cached[4] & 0b1), bool(cached[4] & 0b10)
+    if hash_based:
+        return not checked                      # checked: Python compares the hash itself
+    stat = source.stat()
+    return cached[8:16] == (int(stat.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little") \
+        + (stat.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def caches_for(source: Path):
+    """Every cache this file could be run from. Two, because pytest rewrites the assertions in
+    test files and keeps the result under a name of its own: checking only Python's own cache
+    would leave every test file unchecked."""
+    plain = Path(importlib.util.cache_from_source(str(source)))
+    yield plain
+    if PYTEST_TAG:
+        yield plain.with_name(f"{source.stem}.{PYTEST_TAG}.pyc")
+
+
+def compiled_like(cached: Path, source: Path, config=None):
+    """The file compiled the way whatever wrote this cache compiles it. pytest's own settings
+    decide how it rewrites assertions, so it is asked with the settings this run has."""
+    text = source.read_bytes()
+    if PYTEST_TAG and cached.name.endswith(f".{PYTEST_TAG}.pyc"):
+        from _pytest.assertion import rewrite
+
+        tree = ast.parse(text, filename=str(source))
+        rewrite.rewrite_asserts(tree, text, str(source), config)
+        return compile(tree, str(source), "exec", dont_inherit=True)
+    return compile(text, str(source), "exec", dont_inherit=True)
+
+
+def stale_bytecode(folders=("hearth", "tests"), config=None):
+    """Caches that would be run although they are no longer the file's own code.
+
+    Python reuses a .pyc while the source's timestamp and size still match the ones recorded in
     it, so a change that keeps both (one word swapped for another of the same length, say)
-    leaves the old bytecode in place: the tests would then check code that is not in any file.
-    Returns the sources that disagree with their cache, newest problem first.
+    leaves the old bytecode in place: the tests would then check code that is in no file.
     """
     wrong = []
     for folder in folders:
         for source in sorted((REPO / folder).rglob("*.py")):
-            cached = Path(importlib.util.cache_from_source(str(source)))
-            if not cached.exists():
-                continue
-            try:
+            for cached in caches_for(source):
+                if not cached.exists():
+                    continue
                 raw = cached.read_bytes()
-                if raw[:4] != importlib.util.MAGIC_NUMBER:
-                    continue                    # another Python's cache: this run won't use it
-                # Compiled the way importlib compiles it, so only a stale cache differs.
-                fresh = compile(source.read_bytes(), str(source), "exec", dont_inherit=True)
-                same = same_code(marshal.loads(raw[16:]), fresh)
-            except Exception:
-                same = False                    # unreadable cache: don't trust it either
-            if not same:
-                wrong.append(source.relative_to(REPO))
+                if not would_be_used(raw, source):
+                    continue
+                try:
+                    same = same_code(marshal.loads(raw[16:]),
+                                     compiled_like(cached, source, config))
+                except Exception:
+                    # Its code can't be worked out here (another pytest wrote it, say). Take it
+                    # out of the way rather than trust it: it is written again from the file.
+                    cached.unlink(missing_ok=True)
+                    continue
+                if not same:
+                    wrong.append(cached.relative_to(REPO))
     return wrong
 
 
@@ -81,7 +128,7 @@ def pytest_configure(config):
     guard.install()
     # Before anything is imported: a run against stale bytecode can pass while the code in the
     # files is broken, which is the one failure a test suite must never have.
-    if wrong := stale_bytecode():
+    if wrong := stale_bytecode(config=config):
         raise pytest.UsageError(
             "cached bytecode no longer matches the source, so this run would not be testing "
             "the files as they are: " + ", ".join(str(p) for p in wrong)

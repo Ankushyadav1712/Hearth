@@ -290,9 +290,17 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             event(what, card_id, "failed")
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
         except Exception as e:  # noqa: BLE001 - the card is marked failed; say so, in fixed words
+            # Stopped part-way: cards.fire records that it may have run, so the answer says the
+            # same. (A card left waiting, e.g. the pre-action refresh failing, did not run.)
             event(what, card_id, f"error {type(e).__name__}")
-            return JSONResponse({"ok": False, "error": f"it failed ({type(e).__name__})"},
-                                status_code=500)
+            try:
+                ran = str(s.get_card(card_id)["result"] or "").startswith(cards.MAYBE_RAN)
+            except Exception:  # noqa: BLE001 - the card is gone: keep to the fixed words
+                ran = False
+            return JSONResponse(
+                {"ok": False, "maybe_ran": ran,
+                 "error": (f"It may have run: it stopped part-way ({type(e).__name__})" if ran
+                           else f"it failed ({type(e).__name__})")}, status_code=500)
         event(what, card_id, "done")
         return {"ok": True, "result": result}
 
