@@ -96,8 +96,16 @@ def cmd_sources(args: argparse.Namespace) -> int:
                 print(f"{name} has no chats.", file=sys.stderr)
                 return 2
             rows = src.list_chats()
+            mode = cfg.source(name).chats
+            reads = {"listed": f"Reading the ones you listed (✓). Add a name or number to "
+                               f"[sources.{name}] include_chats to opt in.",
+                     "all": f"Reading every conversation (✓) but the one-way ones — a number "
+                            f"you have never answered that isn't in Contacts — and anything in "
+                            f"[sources.{name}] exclude_chats.",
+                     "everything": f"Reading every chat (✓) except [sources.{name}] "
+                                   f"exclude_chats."}
             print(f"Chats in {name} (messages in the last {cfg.source(name).days} days). "
-                  f"Add a name or number to [sources.{name}] include_chats to opt in.\n")
+                  f"{reads[mode]}\n")
             for chat, count, included in rows[: args.limit]:
                 mark = "✓" if included else " "
                 kind = "group" if chat.is_group else "1:1  "

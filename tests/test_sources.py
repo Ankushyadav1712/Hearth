@@ -718,6 +718,71 @@ def test_whatsapp_mentions_become_names(tmp_path):
     assert item.text == "Alex: congrats @Priya and @Jo, ping @WhatsApp user"
 
 
+# --- how much of a chat app is read -----------------------------------------------------------
+
+def wa_mode(mode, path, contacts=None, **kw):
+    return whatsapp.WhatsAppSource(src_cfg(enabled=True, chats=mode, **kw), path=path,
+                                   contacts=contacts or Contacts({"5554445555": "Priya"}))
+
+
+def chats_read(batch):
+    return {i.meta["chat"] for i in batch.items}
+
+
+def test_all_chats_leaves_out_a_number_you_have_never_answered(wa_db):
+    """"all" is every conversation except the one-way ones: a number that has only ever written
+    to you and isn't in Contacts, which is the shape a passcode or a delivery notice arrives in.
+    Reading those would mean keeping them."""
+    assert chats_read(wa_mode("all", wa_db).read(None)) == {"Sam", "Hiking Crew"}
+    assert chats_read(wa_mode("everything", wa_db).read(None)) == {
+        "Sam", "Hiking Crew", "+15550001111"}
+
+
+def test_a_one_way_number_is_still_read_when_you_ask_for_it_by_name(wa_db):
+    read = wa_mode("all", wa_db, include_chats=["15550001111"]).read(None)
+    assert "+15550001111" in chats_read(read)
+
+
+@pytest.mark.parametrize("mode, include", [("all", []), ("everything", []), ("listed", ["Sam"])])
+def test_an_excluded_chat_is_never_read_whatever_the_mode(wa_db, mode, include):
+    read = wa_mode(mode, wa_db, include_chats=include, exclude_chats=["Sam"]).read(None)
+    assert "Sam" not in chats_read(read)
+
+
+def test_the_listed_mode_still_reads_only_what_is_listed(wa_db):
+    assert chats_read(wa_mode("listed", wa_db).read(None)) == set()
+    assert chats_read(wa_mode("listed", wa_db, include_chats=["Sam"]).read(None)) == {"Sam"}
+
+
+def test_a_backlog_is_read_over_several_runs_and_says_so(wa_db):
+    """A year of chats can't be read in one night: each run takes what it can, says how much is
+    left, and leaves the rest where the next run will find it."""
+    seen, cursor, runs = set(), None, 0
+    while runs < 6:
+        batch = wa_mode("everything", wa_db, max_items=1).read(cursor)
+        seen |= chats_read(batch)
+        cursor, runs = batch.cursor, runs + 1
+        if not batch.notes:
+            break
+        assert "catch up" in batch.notes[0]
+    assert seen == {"Sam", "Hiking Crew", "+15550001111"}   # nothing lost on the way
+    assert runs >= 3                                        # and taken a chat at a time
+
+
+def test_a_long_chat_is_read_a_slice_at_a_time(wa_db, monkeypatch):
+    monkeypatch.setattr(whatsapp, "MESSAGES_PER_RUN", 1)
+    first = wa_mode("listed", wa_db, include_chats=["Sam"]).read(None)
+    assert first.notes and "catch up" in first.notes[0]
+    second = wa_mode("listed", wa_db, include_chats=["Sam"]).read(first.cursor)
+    said = " ".join(i.text for i in first.items + second.items)
+    assert "Running late" in said and "no worries" in said   # the oldest first, then the rest
+
+
+def test_the_chat_list_shows_what_this_mode_would_read(wa_db):
+    listed = {c.name: read for c, _, read in wa_mode("all", wa_db).list_chats()}
+    assert listed["Sam"] is True and listed["+15550001111"] is False
+
+
 @pytest.mark.parametrize("term, expected", [
     ("iTerm.app", "iTerm"), ("Apple_Terminal", "Terminal"), ("vscode", "Visual Studio Code"),
     ("SomeNewTerm", "SomeNewTerm"),

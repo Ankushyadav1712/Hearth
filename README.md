@@ -110,7 +110,17 @@ run them, read your notes, and see every log.
 ```
 
 Databases are copied to a private temp folder, read, and deleted; originals are never opened for
-writing. Chat sources are off until you list specific chats in `include_chats`. Calendar,
+writing. Chat sources start off, and read only the chats you list in `include_chats`. To take in
+a whole app instead, set `chats = "all"`: every conversation except the ones in `exclude_chats`
+and the *one-way* ones — a number that has only ever written to you and isn't in your Contacts,
+which is how a passcode, a bank alert or a delivery notice arrives. Reading those means keeping
+them, so `"all"` leaves them out; `chats = "everything"` takes them too. A chat named in
+`include_chats` is always read, whatever the mode.
+
+Widening a chat source, or the `days` window, leaves a backlog. Hearth works through it a slice
+at a time — at most `max_items` conversations and 400 messages per chat each run, busiest chat
+first — and the run summary says how many are still to catch up. Nothing is lost: each chat
+keeps its own place, so the next run picks up where this one stopped. Calendar,
 Reminders and Mail are off until you enable them (`hearth config update` adds their sections to
 an older config). Upcoming events and reminders are shown to cards as "upcoming" and "already in
 the calendar", so Hearth suggests preparing for them rather than creating duplicates.
@@ -343,7 +353,9 @@ paths = ["~/Documents", "~/Desktop", "~/Downloads"]
 
 [sources.imessage]
 enabled = false
+chats = "listed"                # "listed" | "all" (bar one-way senders) | "everything"
 include_chats = []              # explicit opt-in, e.g. ["Mum", "+15551234567"]
+exclude_chats = []              # never read, whatever the mode says
 days = 90
 
 [sources.images]

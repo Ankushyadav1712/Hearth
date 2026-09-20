@@ -72,12 +72,19 @@ enabled = false
 
 [sources.imessage]
 enabled = false
+chats = "listed"                # "listed": only the ones below. "all": every conversation except
+                                # exclude_chats and numbers you never replied to and don't have in
+                                # Contacts (where passcodes and delivery notices arrive).
+                                # "everything": those one-way ones as well.
 include_chats = []              # explicit opt-in, e.g. ["+15551234567", "Family"]
+exclude_chats = []              # never read these, whatever the mode above says
 days = 90
 
 [sources.whatsapp]
 enabled = false
+chats = "listed"
 include_chats = []
+exclude_chats = []
 days = 90
 
 [sources.calendar]
@@ -144,7 +151,9 @@ class CloudLLM:
 class SourceConfig:
     enabled: bool = False
     paths: list[str] = field(default_factory=list)
+    chats: str = "listed"               # which conversations a chat source reads: see CHAT_MODES
     include_chats: list[str] = field(default_factory=list)
+    exclude_chats: list[str] = field(default_factory=list)
     days: int = 90
     max_files_per_run: int = 500
     days_ahead: int = 60
@@ -218,6 +227,10 @@ SOURCE_DEFAULTS: dict[str, dict] = {
     "images": {"paths": ["~/Documents", "~/Desktop", "~/Downloads"], "max_items": 100},
 }
 CLOUD_PROVIDERS = ("anthropic", "openai", "openai_compatible")
+# Which conversations a chat source reads. "all" leaves out the one-way ones — a number you have
+# never replied to and don't have in Contacts, which is what a passcode or a delivery notice
+# arrives as — because reading those means keeping them. "everything" reads those too.
+CHAT_MODES = ("listed", "all", "everything")
 CLOUD_TASKS = ("kb", "cards")
 EMAIL_TARGETS = ("mail", "gmail")
 
@@ -301,6 +314,10 @@ def parse(raw: dict) -> Config:
                           'e.g. "you@gmail.com"')
     if not (0 <= cfg.schedule.hour <= 23 and 0 <= cfg.schedule.minute <= 59):
         raise ConfigError("[schedule] hour must be 0-23 and minute 0-59")
+    for name, source in cfg.sources.items():
+        if source.chats not in CHAT_MODES:
+            raise ConfigError(f"[sources.{name}] chats must be one of "
+                              f"{', '.join(CHAT_MODES)} (in quotes)")
     return cfg
 
 

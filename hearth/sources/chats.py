@@ -51,6 +51,26 @@ def dump_cursor(seen: dict[str, int]) -> str:
     return json.dumps(seen, sort_keys=True)
 
 
+def wanted(chat: Chat, mode: str, include: Iterable[str], exclude: Iterable[str],
+           one_way: bool) -> bool:
+    """Is this conversation read this run?
+
+    listed      only the ones the user named (the opt-in Hearth ships with).
+    all         every conversation except the ones the user excluded and the one-way ones: a
+                number that has only ever written to you and isn't in your Contacts, which is
+                how a passcode, a bank alert or a delivery notice arrives. Reading those means
+                keeping them, and they are worth nothing to remember.
+    everything  those as well; only exclude_chats is left out.
+    """
+    if matches(chat, exclude):
+        return False
+    if mode == "listed":
+        return matches(chat, include)
+    if mode == "all" and one_way and not chat.is_group:
+        return matches(chat, include)          # unless the user asked for this one by name
+    return True
+
+
 def matches(chat: Chat, include: Iterable[str]) -> bool:
     """Opt-in check: a chat is read only if the user listed its name or an identifier."""
     wanted = {w.strip().casefold() for w in include if w.strip()}

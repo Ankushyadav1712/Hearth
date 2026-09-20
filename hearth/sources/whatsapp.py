@@ -1,4 +1,5 @@
-"""WhatsApp desktop source (ChatStorage.sqlite). Per-chat opt-in only."""
+"""WhatsApp desktop source (ChatStorage.sqlite). Which chats are read is the
+`[sources.whatsapp] chats` mode: the listed ones, or all of them bar the one-way senders."""
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from .. import config
 from .base import Batch, Source, apple_time, probe, to_apple_time
-from .chats import Chat, Message, dump_cursor, load_cursor, matches, windows
+from .chats import Chat, Message, dump_cursor, load_cursor, wanted, windows
 from .contacts import Contacts
 from .sqlite_copy import columns, has_table, open_copy
 
@@ -23,6 +24,9 @@ CHAT_SESSIONS = {DIRECT_SESSION, *GROUP_SESSIONS}
 # media, system notices ("X added Y"), calls, deletions and so on.
 TEXT_MESSAGE_TYPES = (0, 7)
 MAX_MESSAGES = 100_000
+# Messages read from one chat in one run: a long history arrives over a few runs rather than
+# in one that never ends.
+MESSAGES_PER_RUN = 400
 
 
 def _jid_number(jid: str | None) -> str:
@@ -62,8 +66,11 @@ class WhatsAppSource(Source):
     def __init__(self, cfg: config.SourceConfig, path: Path | None = None,
                  contacts: Contacts | None = None):
         self.path = path or config.home_dir() / DB
+        self.mode = cfg.chats
         self.include = cfg.include_chats
+        self.exclude = cfg.exclude_chats
         self.days = cfg.days
+        self.limit = max(0, cfg.max_items)      # items per run: a backlog is read over several
         self._contacts = contacts
 
     @property
@@ -100,22 +107,48 @@ class WhatsAppSource(Source):
             "SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME WHERE ZPUSHNAME IS NOT NULL")}
 
     def list_chats(self) -> list[tuple[Chat, int, bool]]:
+        """Every chat, how many messages it has in the window, and whether this run would read
+        it — under the mode in force, not just the opt-in list."""
         cutoff = to_apple_time(time.time() - self.days * 86400)
         with open_copy(self.path) as conn:
             chats = self._chats(conn)
             counts = dict(conn.execute(
                 "SELECT ZCHATSESSION, COUNT(*) FROM ZWAMESSAGE WHERE ZMESSAGEDATE > ? "
                 "GROUP BY ZCHATSESSION", (cutoff,)).fetchall())
-        rows = [(c, counts.get(pk, 0), matches(c, self.include)) for pk, c in chats.items()]
+            one_way = self._one_way(conn, cutoff)
+        rows = [(c, counts.get(pk, 0),
+                 wanted(c, self.mode, self.include, self.exclude, pk in one_way))
+                for pk, c in chats.items()]
         return sorted(rows, key=lambda r: r[1], reverse=True)
+
+    def _one_way(self, conn, cutoff: float) -> set[int]:
+        """Chats nothing has ever been sent to from here, whose number isn't in Contacts: the
+        shape a passcode, a bank alert or a delivery notice arrives in."""
+        answered = {row[0] for row in conn.execute(
+            "SELECT DISTINCT ZCHATSESSION FROM ZWAMESSAGE "
+            "WHERE ZISFROMME = 1 AND ZMESSAGEDATE > ?", (cutoff,))}
+        # Linked to a card in Contacts. Not in every version of the database, so it is asked
+        # for only where it exists; the Contacts lookup below stands on its own.
+        known = {row[0] for row in conn.execute(
+            "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTABID IS NOT NULL")} \
+            if "ZCONTACTABID" in columns(conn, "ZWACHATSESSION") else set()
+        one_way = set()
+        for pk, chat in self._chats(conn).items():
+            if pk in answered or pk in known or chat.is_group:
+                continue
+            if any(self.contacts.name(_jid_number(i)) for i in (chat.key, *chat.identifiers)):
+                continue
+            one_way.add(pk)
+        return one_way
 
     def read(self, cursor: str | None) -> Batch:
         """Cursor is a JSON map of chat jid → last message Z_PK read."""
         seen = load_cursor(cursor)
-        if not self.include:
+        if self.mode == "listed" and not self.include:
             return Batch([], cursor)
         cutoff = to_apple_time(time.time() - self.days * 86400)
         items = []
+        waiting = 0
         with open_copy(self.path) as conn:
             chats = self._chats(conn)
             push = self._push_names(conn)
@@ -137,8 +170,18 @@ class WhatsAppSource(Source):
                 f"AND COALESCE(m.ZMESSAGETYPE, 0) IN {TEXT_MESSAGE_TYPES}"
                 if "ZMESSAGETYPE" in columns(conn, "ZWAMESSAGE") else ""
             )
-            for pk, chat in chats.items():
-                if not matches(chat, self.include):
+            one_way = self._one_way(conn, cutoff)
+            recent = ({pk: date or 0.0 for pk, date in conn.execute(
+                "SELECT Z_PK, ZLASTMESSAGEDATE FROM ZWACHATSESSION")}
+                if "ZLASTMESSAGEDATE" in columns(conn, "ZWACHATSESSION") else {})
+            # Busiest first, so a backlog is read in the order it is likely to matter. A chat
+            # already read comes back empty next run, which lets the next ones have their turn.
+            for pk, chat in sorted(chats.items(),
+                                   key=lambda kv: -recent.get(kv[0], 0.0)):
+                if not wanted(chat, self.mode, self.include, self.exclude, pk in one_way):
+                    continue
+                if len(items) >= self.limit:
+                    waiting += 1              # its turn next run: its cursor is left alone
                     continue
                 rows = conn.execute(
                     f"""SELECT m.Z_PK, m.ZISFROMME, m.ZTEXT, m.ZMESSAGEDATE, m.ZFROMJID,
@@ -146,9 +189,11 @@ class WhatsAppSource(Source):
                         FROM ZWAMESSAGE m {member_join}
                         WHERE m.ZCHATSESSION = ? AND m.Z_PK > ? AND m.ZMESSAGEDATE > ?
                           {type_filter}
-                        ORDER BY m.Z_PK DESC LIMIT {MAX_MESSAGES}""",
+                        ORDER BY m.Z_PK ASC LIMIT {MESSAGES_PER_RUN}""",
                     (pk, seen.get(chat.key, 0), cutoff),
                 ).fetchall()
+                if len(rows) == MESSAGES_PER_RUN:
+                    waiting += 1              # there may be more of this one: read next run
                 if not rows:
                     continue
                 seen[chat.key] = max(r["Z_PK"] for r in rows)
@@ -168,4 +213,5 @@ class WhatsAppSource(Source):
                     msgs.append(Message(r["Z_PK"], apple_time(r["ZMESSAGEDATE"]), sender,
                                         resolve_mentions(r["ZTEXT"], mention_names)))
                 items.extend(windows(self.name, chat, msgs))
-        return Batch(items, dump_cursor(seen))
+        notes = [f"{waiting} chat(s) still to catch up: the next run reads more"] if waiting else []
+        return Batch(items, dump_cursor(seen), notes=notes)
