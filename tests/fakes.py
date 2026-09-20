@@ -152,7 +152,8 @@ def make_whatsapp(path: Path, sessions: list[dict], messages: list[dict],
     conn = sqlite3.connect(path)
     conn.executescript("""
         CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID TEXT,
-                                     ZPARTNERNAME TEXT, ZSESSIONTYPE INTEGER);
+                                     ZPARTNERNAME TEXT, ZSESSIONTYPE INTEGER,
+                                     ZCONTACTABID INTEGER);
         CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER,
                                  ZISFROMME INTEGER, ZTEXT TEXT, ZMESSAGEDATE REAL,
                                  ZFROMJID TEXT, ZGROUPMEMBER INTEGER, ZMESSAGETYPE INTEGER);
@@ -162,8 +163,9 @@ def make_whatsapp(path: Path, sessions: list[dict], messages: list[dict],
     """)
     for s in sessions:
         kind = s.get("type", 1 if s.get("group") else 0)
-        conn.execute("INSERT INTO ZWACHATSESSION VALUES (?,?,?,?)",
-                     (s["id"], s["jid"], s.get("name"), kind))
+        # A real database stores 0 for "no card in Contacts", never NULL.
+        conn.execute("INSERT INTO ZWACHATSESSION VALUES (?,?,?,?,?)",
+                     (s["id"], s["jid"], s.get("name"), kind, s.get("abid", 0)))
     for g in members:
         conn.execute("INSERT INTO ZWAGROUPMEMBER VALUES (?,?,?)",
                      (g["id"], g["jid"], g.get("name")))

@@ -801,6 +801,19 @@ def test_a_chat_waiting_its_turn_does_not_fall_out_of_the_window(tmp_path, monke
     assert {i.meta["chat"] for i in second.items} == {"Ben"}   # still read, though 94 days old
 
 
+def test_no_card_in_contacts_is_stored_as_zero_not_as_nothing(tmp_path):
+    """WhatsApp writes 0 in ZCONTACTABID for a chat with no card in Contacts — every one of
+    512 sessions on the Mac this was written for — so asking for "not null" would call the
+    whole address book a contact and leave nobody out."""
+    db = make_whatsapp(
+        tmp_path / "ChatStorage.sqlite",
+        [{"id": 1, "jid": "1@s.whatsapp.net", "name": "Bank"},              # abid 0: a stranger
+         {"id": 2, "jid": "2@s.whatsapp.net", "name": "Ravi", "abid": 42}],  # a card in Contacts
+        [{"id": 1, "chat": 1, "ts": NOW - DAY, "text": "Your code is 123456"},
+         {"id": 2, "chat": 2, "ts": NOW - DAY, "text": "call me when you can"}])
+    assert {i.meta["chat"] for i in wa_mode("all", db).read(None).items} == {"Ravi"}
+
+
 def test_someone_you_answered_long_ago_is_not_a_stranger(tmp_path):
     """Whether a chat is one-way can't depend on today's date. A reply from before the window
     still means this is someone you talk to, so the chat goes on being read."""
