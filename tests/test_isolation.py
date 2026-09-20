@@ -1,8 +1,10 @@
 """The test-isolation net itself (tests/conftest.py, tests/guard/). Every program here is a
 harmless stand-in that only writes a marker file; the real launchctl is never involved."""
 
+import ast
+import importlib.util
+import marshal
 import os
-import py_compile
 import socket
 import subprocess
 import sys
@@ -143,33 +145,57 @@ def test_home_proxies_and_keys_are_the_tests_own(hearth_home):
     assert os.environ["NO_PROXY"] == "*"
 
 
-def test_bytecode_left_over_from_other_code_stops_the_run(tmp_path, monkeypatch):
+NEW = "def check(x):\n    assert x == 'new'\n"
+OLD = "def check(x):\n    assert x == 'old'\n"          # the same length, so the same size
+
+
+def cache_from(module: Path, cached: Path, rewritten: bool) -> None:
+    """Compile the file into `cached` the way Python does, or the way pytest does for a test
+    file (assertions rewritten), and record the timestamp in it as both of them do."""
+    source = module.read_bytes()
+    if rewritten:
+        from _pytest.assertion import rewrite
+
+        tree = ast.parse(source, filename=str(module))
+        rewrite.rewrite_asserts(tree, source, str(module), None)
+        code = compile(tree, str(module), "exec", dont_inherit=True)
+    else:
+        code = compile(source, str(module), "exec", dont_inherit=True)
+    stat = module.stat()
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(importlib.util.MAGIC_NUMBER + bytes(4)
+                       + (int(stat.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little")
+                       + (stat.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+                       + marshal.dumps(code))
+
+
+@pytest.mark.parametrize("rewritten", [False, True], ids=["python's cache", "pytest's cache"])
+def test_bytecode_left_over_from_other_code_stops_the_run(rewritten, tmp_path, monkeypatch):
     """A .pyc is reused while the source's timestamp and size still match it, so a change that
     keeps both would otherwise be tested through the old bytecode (it happened here: one word
-    swapped for another of the same length)."""
-    import importlib.util
-
+    swapped for another of the same length). pytest keeps its own cache of every test file,
+    under its own name, so both have to be looked at."""
     package = tmp_path / "pretend"
     package.mkdir()
-    module = package / "thing.py"
-    module.write_text("def answer():\n    return 'new'\n")
+    module = package / "test_thing.py"
+    module.write_text(NEW)
     monkeypatch.setattr(conftest, "REPO", tmp_path)
     assert conftest.stale_bytecode(["pretend"]) == []      # no cache yet: nothing to disagree
 
-    cached = Path(importlib.util.cache_from_source(str(module)))
-    cached.parent.mkdir(parents=True, exist_ok=True)
-    before = module.stat()
-    module.write_text("def answer():\n    return 'old'\n")  # same length, so same size
-    py_compile.compile(str(module), cfile=str(cached))
-    module.write_text("def answer():\n    return 'new'\n")
-    os.utime(module, (before.st_atime, before.st_mtime))    # and the timestamp put back
-    assert conftest.stale_bytecode(["pretend"]) == [Path("pretend/thing.py")]
+    name = f"test_thing.{conftest.PYTEST_TAG}.pyc" if rewritten else "test_thing.cpython-%d%d.pyc" \
+        % sys.version_info[:2]
+    cached = package / "__pycache__" / name
+    module.write_text(OLD)
+    cache_from(module, cached, rewritten)
+    stamp = module.stat().st_mtime                          # what the cache says the file was
+    module.write_text(NEW)                                  # changed, but not in any way the
+    os.utime(module, (stamp, stamp))                        # cache is checked against
+    assert conftest.stale_bytecode(["pretend"]) == [cached.relative_to(tmp_path)]
 
-    cached.unlink()
-    py_compile.compile(str(module), cfile=str(cached))
+    cache_from(module, cached, rewritten)                   # the file's own code: nothing to say
     assert conftest.stale_bytecode(["pretend"]) == []
 
-    # An ordinary edit changes the timestamp, so Python throws that cache away by itself and
-    # the run goes ahead: only a cache Python would still use is worth stopping for.
-    module.write_text("def answer():\n    return 'newer and longer'\n")
+    # An ordinary edit changes the timestamp, so the cache is thrown away by whoever wrote it
+    # and the run goes ahead: only a cache that would still be used is worth stopping for.
+    module.write_text("def check(x):\n    assert x == 'newer and longer'\n")
     assert conftest.stale_bytecode(["pretend"]) == []
