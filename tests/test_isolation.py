@@ -2,6 +2,7 @@
 harmless stand-in that only writes a marker file; the real launchctl is never involved."""
 
 import os
+import py_compile
 import socket
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import conftest
 import hearth_test_guard as guard
 
 
@@ -139,3 +141,30 @@ def test_home_proxies_and_keys_are_the_tests_own(hearth_home):
     assert Path(os.path.expanduser("~")) == hearth_home
     assert not any(os.environ.get(v) for v in ("HTTPS_PROXY", "ALL_PROXY", "ANTHROPIC_API_KEY"))
     assert os.environ["NO_PROXY"] == "*"
+
+
+def test_bytecode_left_over_from_other_code_stops_the_run(tmp_path, monkeypatch):
+    """A .pyc is reused while the source's timestamp and size still match it, so a change that
+    keeps both would otherwise be tested through the old bytecode (it happened here: one word
+    swapped for another of the same length)."""
+    import importlib.util
+
+    package = tmp_path / "pretend"
+    package.mkdir()
+    module = package / "thing.py"
+    module.write_text("def answer():\n    return 'new'\n")
+    monkeypatch.setattr(conftest, "REPO", tmp_path)
+    assert conftest.stale_bytecode(["pretend"]) == []      # no cache yet: nothing to disagree
+
+    cached = Path(importlib.util.cache_from_source(str(module)))
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    before = module.stat()
+    module.write_text("def answer():\n    return 'old'\n")  # same length, so same size
+    py_compile.compile(str(module), cfile=str(cached))
+    module.write_text("def answer():\n    return 'new'\n")
+    os.utime(module, (before.st_atime, before.st_mtime))    # and the timestamp put back
+    assert conftest.stale_bytecode(["pretend"]) == [Path("pretend/thing.py")]
+
+    cached.unlink()
+    py_compile.compile(str(module), cfile=str(cached))
+    assert conftest.stale_bytecode(["pretend"]) == []
