@@ -311,6 +311,13 @@ def fire(store: Store, card_id: int, runner: actions.Runner | None = None, *,
             raise
         try:
             result = actions.run(card["action_type"], card["params"], runner)
+        except actions.Blocked as e:
+            # Nothing ran, and it isn't the card's fault: leave it waiting, and say where it
+            # can be run instead.
+            store.release_card(card_id)
+            store.log_audit(card_id, card["action_type"], card["params"], f"blocked: {e}")
+            raise actions.Blocked(f"{e} This card is still waiting: "
+                                  f"`hearth cards fire {card_id}`.") from None
         except actions.ActionError as e:
             store.finish_card(card_id, "failed", str(e))
             store.log_audit(card_id, card["action_type"], card["params"], f"failed: {e}")

@@ -272,6 +272,11 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
         except cards.NotFireable as e:
             event(what, card_id, "refused")
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        except actions.Blocked as e:
+            # macOS refused the permission: nothing ran and the card is still waiting.
+            event(what, card_id, "blocked")
+            return JSONResponse({"ok": False, "error": str(e), "blocked": True},
+                                status_code=400)
         except actions.ActionError as e:
             event(what, card_id, "failed")
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)

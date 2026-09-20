@@ -114,13 +114,16 @@ def test_a_gmail_draft_says_it_travels_to_google():
     assert "clipboard" in long
 
 
-def test_automation_errors_name_the_app_that_needs_permission(monkeypatch):
+def test_automation_errors_say_what_to_do_about_them(monkeypatch):
     monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
-    text = actions._apple_error("execution error: Not authorized (-1743)", "Reminders")
-    assert "iTerm" in text and "control Reminders" in text
-    monkeypatch.delenv("TERM_PROGRAM")                  # as under launchd
-    text = actions._apple_error("(-1743)", "Calendar")
-    assert "the Python app at" in text and "control Calendar" in text
+    text, blocked = actions._apple_error("execution error: Not authorized (-1743)", "Reminders")
+    assert blocked and "iTerm" in text and "control Reminders" in text
+    monkeypatch.delenv("TERM_PROGRAM")                  # as under launchd (the menu's helper)
+    text, blocked = actions._apple_error("(-1743)", "Calendar")
+    assert blocked and "Run this one in a terminal" in text and "control Calendar" in text
+    assert "the Python app at" in text                  # in case macOS does list it
+    text, blocked = actions._apple_error("execution error: it went wrong (-42)", "Mail")
+    assert not blocked and "it went wrong" in text
 
 
 # --- the confirmation -----------------------------------------------------------------------

@@ -168,6 +168,8 @@ move to a hidden `.archive` folder (restored by `--reset`); notes you did edit s
 ```sh
 .venv/bin/hearth cards            # what's waiting
 .venv/bin/hearth cards fire 3     # confirms first; --dry-run changes nothing
+.venv/bin/hearth cards --failed   # cards that didn't run, and why
+.venv/bin/hearth cards retry 3    # put one of those back in the waiting list
 .venv/bin/hearth audit            # everything that has actually run
 ```
 
@@ -193,8 +195,18 @@ in Mail. Nothing is sent."), shows a link's real host (a lookalike `аpple.com` 
 `xn--pple-43d.com`), and has invisible or text-reversing characters removed. If the card is
 edited, or the email route changes, between showing it and running it, it doesn't run: you're
 asked to look again. A card runs at most once, even if the terminal, the dashboard and the menu
-bar all fire it at the same moment. If macOS blocks an action, the message names the app to
-allow in Settings (your terminal, or the Python app when the nightly job or the menu bar ran it).
+bar all fire it at the same moment.
+
+**When macOS says no.** Reminders, Calendar and Mail drafts work by controlling those apps, which
+needs macOS's Automation permission. That permission belongs to whatever started Hearth: your
+terminal when you run `hearth cards fire`, and the Python itself when the nightly job or the menu
+bar's helper does. macOS may refuse the second kind outright, without offering to allow it (there
+is then nothing to switch on under System Settings → Privacy & Security → Automation). Hearth
+treats that as "not run": the card stays waiting, and says to run it in a terminal instead, where
+your terminal's own permission covers it. Notes, links, clipboard cards and Gmail drafts are
+unaffected, because they control no other app. A card that failed for some other reason
+(Reminders wasn't running, say) can be put back with `hearth cards retry <id>` once you've fixed
+the cause.
 
 ### Let your AI apps read it
 
@@ -267,7 +279,9 @@ From the menu you can also act, with the same rules as everywhere else:
 - **Run a card:** open its Details, press Run…, then press the button that names what will
   happen ("Create reminder"). Esc cancels; Return never runs anything. It runs only if the card
   is still exactly what you were shown, and only within two minutes of that second click.
-  Everything stays a draft: nothing is sent.
+  Everything stays a draft: nothing is sent. If macOS won't let the helper control Reminders,
+  Calendar or Mail (see "When macOS says no" above), the card stays waiting and says so; run
+  that one in a terminal.
 - **Dismiss** a card, **Run now** (a full run, even on battery, as the dashboard does), open the
   **Dashboard** without a terminal, and, when the nightly job has been unloaded, **Turn the
   nightly run back on** (it reloads the job you installed; it never rewrites it).

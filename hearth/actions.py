@@ -40,6 +40,12 @@ class ActionError(ValueError):
     """Invalid parameters, or an action that could not be carried out."""
 
 
+class Blocked(ActionError):
+    """macOS wouldn't let this Hearth control the app (Reminders, Calendar, Mail). Nothing ran,
+    and the card is left as it was: Automation permission belongs to whatever started Hearth,
+    so the same card usually runs from a terminal, where that permission is the terminal's."""
+
+
 # --- parameter schema -----------------------------------------------------------------------
 
 
@@ -375,7 +381,8 @@ class Runner:
         except subprocess.TimeoutExpired as e:
             raise ActionError("the app did not respond") from e
         if proc.returncode != 0:
-            raise ActionError(_apple_error(proc.stderr, app))
+            message, blocked = _apple_error(proc.stderr, app)
+            raise (Blocked if blocked else ActionError)(message)
         return proc.stdout.strip()
 
     # The errors below say what failed in fixed words: an exception's own text would carry the
@@ -423,16 +430,26 @@ class Runner:
         return f"saved {path}"
 
 
-def _apple_error(stderr: str, app: str = "the app") -> str:
+def _apple_error(stderr: str, app: str = "the app") -> tuple[str, bool]:
+    """What to tell the user, and whether macOS refused the permission (so nothing ran)."""
+    import os
+
     text = " ".join(stderr.split())
     if "-1743" in text or "not allowed" in text.lower():
         from .sources.base import fda_app
 
         # Permission belongs to whatever started Hearth: a terminal, or under launchd (the
-        # nightly job, the menu bar's helper) the Python app itself.
-        return (f"macOS blocked this. Allow {fda_app()} to control {app} in System Settings "
-                "→ Privacy & Security → Automation, then try again.")
-    return text[:200] or "the app reported an error"
+        # nightly job, the menu bar's helper) the Python app itself. macOS often won't even
+        # offer the choice for the latter: there is then nothing to switch on in Settings, and
+        # the way through is a terminal, whose own permission covers it.
+        if os.environ.get("TERM_PROGRAM"):
+            return (f"macOS blocked this. Allow {fda_app()} to control {app} in System Settings "
+                    "→ Privacy & Security → Automation, then try again.", True)
+        return (f"macOS won't let Hearth's background helper control {app}. Run this one in a "
+                "terminal instead, where your terminal's own permission covers it "
+                f"(or allow {fda_app()} under System Settings → Privacy & Security → "
+                "Automation, if it's listed there).", True)
+    return (text[:200] or "the app reported an error", False)
 
 
 REMINDER_SCRIPT = """

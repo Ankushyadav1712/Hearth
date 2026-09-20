@@ -16,6 +16,7 @@ import Foundation
 //   harness helper FILE...      what reading each file as dashboard.json gives
 //   harness requests < case     every request the menu can send the helper, as URLs
 //   harness flow    < steps     one card's Run… flow, step by step
+//   harness outcome < cases     what the menu says after a card ran (on the card, or a notice)
 //
 // Times are formatted in the process's time zone (TZ), like Python's time.localtime.
 
@@ -310,6 +311,23 @@ case "flow":
             out["request"] = request.method + " " + url.absoluteString
         }
         return out
+    })
+case "outcome":
+    // [{name, still_waiting, status, body, down, lost}]: what the menu says after a card ran.
+    emit(JSON(readInput()).array.map { item -> [String: Any] in
+        var interaction = Interaction()
+        var flow = CardFlow()
+        flow.phase = .working
+        interaction.flows[1] = flow
+        let result: HelperResult = item["down"].bool == true ? .helperDown
+            : item["lost"].bool == true ? .noAnswer
+            : .answered(HelperResponse(status: item["status"].int ?? 200,
+                                       body: item["body"].string?.data(using: .utf8)))
+        interaction.finished(card: 1, named: item["name"].string ?? "Card", result,
+                             stillWaiting: item["still_waiting"].bool ?? false, now: 100)
+        return ["phase": interaction.flows[1].map { phaseName($0.phase) } ?? "gone",
+                "notices": interaction.notices.map(\.text),
+                "helper_down": interaction.helperDown]
     })
 case "pong":
     // [{helper, status, body}]: would the app take this answer for its helper?

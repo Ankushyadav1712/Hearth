@@ -165,25 +165,9 @@ final class AppModel: ObservableObject, MenuActions {
         rebuild()
         helper.send(request) { [weak self] result in
             guard let self else { return }
-            self.interaction.heard(result, now: self.now)
-            self.interaction.flows[id]?.finished(result)
-            switch (result, self.interaction.flows[id]?.phase) {
-            case (.noAnswer, _):
-                // It may well have run: the card has probably left the list already, so this
-                // is said on its own line, not on the card.
-                self.interaction.note("\(name): no answer from Hearth's helper, so it may have "
-                                      + "run. Look for it before trying again.", now: self.now)
-                self.interaction.flows[id] = nil
-            case (_, .done(let what)?):
-                self.interaction.note("\(name): \(what)", now: self.now)
-                self.interaction.flows[id] = nil
-            case (.answered, .failed(let why)?):
-                // The helper said no, and marked the card failed: it has left the list.
-                self.interaction.note("\(name) didn't run: \(why)", now: self.now)
-                self.interaction.flows[id] = nil
-            default:
-                break                       // not sent, or changed: said on the card itself
-            }
+            self.reload()                                  // the card may already have gone
+            self.interaction.finished(card: id, named: name, result,
+                                      stillWaiting: self.digest(of: id) != nil, now: self.now)
             self.reload()
         }
     }

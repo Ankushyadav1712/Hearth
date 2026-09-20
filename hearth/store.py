@@ -442,6 +442,14 @@ class Store:
             cur = self.conn.execute(sql, args)
         return cur.rowcount == 1
 
+    def retry_card(self, card_id: int) -> bool:
+        """Put a card that failed back in the waiting list (after fixing what stopped it)."""
+        with self.tx():
+            cur = self.conn.execute(
+                "UPDATE cards SET status='pending', claimed_at=NULL, result=NULL "
+                "WHERE id=? AND status='failed'", (card_id,))
+        return cur.rowcount == 1
+
     def release_card(self, card_id: int) -> None:
         """Give back a claim that ran nothing (stopped before the action started)."""
         with self.tx():

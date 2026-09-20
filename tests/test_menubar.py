@@ -2109,7 +2109,7 @@ def test_only_the_helpers_own_ok_counts(harness):
         assert got[-1]["phase"].startswith("failed"), answer
     lost = flow(harness, {"op": "ask", "digest": d, "now": 0},
                 {"op": "confirm", "current": d, "now": 1}, {"op": "answer", "lost": True})
-    assert lost[-1]["phase"].startswith("failed: No answer") and "may have run" in \
+    assert lost[-1]["phase"].startswith("failed: no answer") and "may have run" in \
         lost[-1]["phase"]
     helper = {"schema": 1, "pid": 4242, "port": 50123, "token": TOKEN32}
     assert ask(harness, "pong", [
@@ -2482,3 +2482,110 @@ def test_a_confirmation_lapses_if_the_clock_goes_back(harness):
                {"op": "seen", "current": d, "now": 999.5},            # tiny jitter: fine
                {"op": "seen", "current": d, "now": 400})              # the clock went back
     assert [g["phase"] for g in got] == ["confirming", "confirming", "expired"]
+
+
+# --- a card macOS blocked stays waiting -----------------------------------------------------------
+
+def blocked_runner(tmp_path):
+    class Refused(actions.Runner):
+        def osascript(self, script, args, app="the app"):
+            message, _ = actions._apple_error("execution error: Not authorized. (-1743)", app)
+            raise actions.Blocked(message)
+    return Refused(kb_dir=tmp_path)
+
+
+def reminder_card(store, fp="r1"):
+    return store.add_card(title="Book the dentist", why="Mentioned twice",
+                          action_type="create_reminder",
+                          params={"title": "Book the dentist", "due": "2026-10-05 09:00"},
+                          sources=[], fingerprint=fp, expires_at=time.time() + 86400)
+
+
+def test_a_card_macos_blocked_stays_waiting(hearth_home, tmp_path, monkeypatch):
+    from hearth import cards
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)          # as under launchd
+    with Store() as store:
+        card = reminder_card(store)
+        with pytest.raises(actions.Blocked) as refused:
+            cards.fire(store, card, blocked_runner(tmp_path))
+        assert "in a terminal" in str(refused.value)
+        assert f"hearth cards fire {card}" in str(refused.value)
+        fresh = store.get_card(card)
+        assert fresh["status"] == "pending" and fresh["claimed_at"] is None
+        assert [row["outcome"].split(":")[0] for row in store.recent("audit", 5)] == ["blocked"]
+        published = json.loads(status.status_path().read_text())
+        assert [c["id"] for c in published["cards"]] == [card]      # still in the menu
+        # It runs from a terminal, where the permission belongs to the terminal.
+        assert "reminder" in cards.fire(store, card, AllowedRunner(tmp_path))
+        assert store.get_card(card)["status"] == "done"
+
+
+class AllowedRunner(actions.Runner):
+    """A terminal's permission covers it: the same card then runs."""
+
+    def osascript(self, script, args, app="the app"):
+        return "ok"
+
+
+def test_the_dashboard_and_menu_say_a_blocked_card_is_still_waiting(hearth_home, tmp_path,
+                                                                    monkeypatch, capsys):
+    from hearth.web import app as web
+
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    monkeypatch.setattr(actions.Runner, "from_config",
+                        classmethod(lambda cls, cfg, dry_run=False: blocked_runner(tmp_path)))
+    client = web_client(config.load(), events=web._log_event)
+    auth = {"x-hearth-token": TOKEN32}
+    with Store() as store:
+        card = reminder_card(store)
+    shown = client.get("/api/cards", headers=auth).json()[0]["confirm"]
+    refused = client.post(f"/api/cards/{card}/fire?expect={shown}", headers=auth)
+    assert refused.status_code == 400 and refused.json()["blocked"] is True
+    assert "in a terminal" in refused.json()["error"]
+    assert [c["id"] for c in client.get("/api/cards", headers=auth).json()] == [card]
+    assert f"fire card={card} blocked" in capsys.readouterr().out
+
+
+def test_hearth_cards_retry_puts_a_failed_card_back(hearth_home, tmp_path, monkeypatch, capsys):
+    from hearth import cards
+
+    with Store() as store:
+        card = reminder_card(store)
+
+        class Broken(actions.Runner):
+            def osascript(self, script, args, app="the app"):
+                raise actions.ActionError("Reminders isn't running")
+        with pytest.raises(actions.ActionError):
+            cards.fire(store, card, Broken(kb_dir=tmp_path))
+        assert store.get_card(card)["status"] == "failed"
+    assert cli.main(["cards", "list", "--failed"]) == 0
+    listed = capsys.readouterr().out
+    assert "1 card(s) failed" in listed and "Reminders isn't running" in listed
+    assert cli.main(["cards", "retry", str(card)]) == 0
+    assert "waiting again" in capsys.readouterr().out
+    with Store() as store:
+        assert store.get_card(card)["status"] == "pending"
+        assert json.loads(status.status_path().read_text())["cards"][0]["id"] == card
+    assert cli.main(["cards", "retry", str(card)]) == 1          # it isn't failed any more
+    assert "not failed" in capsys.readouterr().err
+
+
+@needs_swift
+def test_the_menu_says_what_came_of_a_card_in_the_right_place(harness):
+    got = ask(harness, "outcome", [
+        {"name": "Dentist", "still_waiting": True, "status": 400,
+         "body": '{"ok": false, "blocked": true, "error": "macOS won\'t let Hearth\'s helper."}'},
+        {"name": "Dentist", "still_waiting": False, "status": 400,
+         "body": '{"ok": false, "error": "Reminders isn\'t running"}'},
+        {"name": "Notes", "still_waiting": False, "status": 200,
+         "body": '{"ok": true, "result": "saved"}'},
+        {"name": "Dentist", "still_waiting": True, "lost": True},
+        {"name": "Dentist", "still_waiting": True, "down": True}])
+    blocked, failed, done, lost, down = got
+    assert blocked["phase"] == "failed" and blocked["notices"] == []      # said on the card
+    assert failed["phase"] == "gone" and failed["notices"] == ["Dentist didn't run: Reminders "
+                                                               "isn't running"]
+    assert done["notices"] == ["Notes: saved"] and done["phase"] == "gone"
+    assert lost["phase"] == "gone" and "may have run" in lost["notices"][0]
+    assert down["phase"] == "failed" and down["helper_down"] is True      # nothing was sent
