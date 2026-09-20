@@ -204,9 +204,14 @@ bar's helper does. macOS may refuse the second kind outright, without offering t
 is then nothing to switch on under System Settings → Privacy & Security → Automation). Hearth
 treats that as "not run": the card stays waiting, and says to run it in a terminal instead, where
 your terminal's own permission covers it. Notes, links, clipboard cards and Gmail drafts are
-unaffected, because they control no other app. A card that failed for some other reason
-(Reminders wasn't running, say) can be put back with `hearth cards retry <id>` once you've fixed
-the cause.
+unaffected, because they control no other app.
+
+Only a refusal *before* the app has done anything counts as "nothing ran": each script says when
+the app first answers it, so a failure after that (the reminder exists, setting its due date
+fails) is recorded as "may have run". So is an action that never answered, and one stopped by a
+Ctrl-C. Those cards are marked failed and say to check the app; `hearth cards --failed` lists
+them, and `hearth cards retry <id>` puts one back once you've fixed the cause, asking first if
+it may already have happened.
 
 ### Let your AI apps read it
 

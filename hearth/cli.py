@@ -405,6 +405,11 @@ def cmd_cards(args: argparse.Namespace) -> int:
             print(f"Did not run: card {args.id} changed since it was shown. Look again with "
                   f"`hearth cards show {args.id}`.", file=sys.stderr)
             return 1
+        except actions.Uncertain as e:
+            print(f"May have run: {e}\n"
+                  "Check the app before trying again; the card is marked failed "
+                  f"(`hearth cards retry {args.id} --yes` puts it back).", file=sys.stderr)
+            return 1
         except (actions.ActionError, cards.NotFireable) as e:
             print(f"Did not run: {e}", file=sys.stderr)
             return 1

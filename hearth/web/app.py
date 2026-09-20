@@ -134,10 +134,13 @@ class RunState:
 
 def create_app(cfg: config.Config | None = None, token: str | None = None,
                model_factory=None, *, cookie: str = COOKIE, events=None,
-               activity: Activity | None = None, hosts: frozenset[str] | None = None) -> FastAPI:
+               activity: Activity | None = None, hosts: frozenset[str] | None = None,
+               interactive: bool = False) -> FastAPI:
     """`cfg`: a fixed config (tests); by default config.toml is followed as it changes.
     `events(operation, card_id, result)` hears what was done, for a log: codes and ids only,
-    never card text. `hosts`: the Host headers accepted (the helper: only its own address)."""
+    never card text. `hosts`: the Host headers accepted (the helper: only its own address).
+    `interactive`: started by hand from a terminal (so a permission belongs to that terminal),
+    rather than by launchd as the menu bar's helper."""
     settings = Settings(cfg)
     settings()                                    # a broken config fails now, not mid-request
     token = token or secrets.token_urlsafe(24)
@@ -254,7 +257,8 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
     def api_fire(card_id: int, dry_run: bool = False, expect: str = "", at: float | None = None,
                  _=api, s: Store = Depends(store)):
         try:
-            runner = actions.Runner.from_config(settings.strict(), dry_run=dry_run)
+            runner = actions.Runner.from_config(settings.strict(), dry_run=dry_run,
+                                                interactive=interactive)
         except config.ConfigError as e:
             event("dry-run" if dry_run else "fire", card_id, "config-error")
             return JSONResponse({"ok": False, "error": _config_error(e)}, status_code=503)
@@ -277,6 +281,11 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             event(what, card_id, "blocked")
             return JSONResponse({"ok": False, "error": str(e), "blocked": True},
                                 status_code=400)
+        except actions.Uncertain as e:
+            # The app had answered: it may have run. The card is marked failed, and says so.
+            event(what, card_id, "maybe-ran")
+            return JSONResponse({"ok": False, "error": f"It may have run: {e}",
+                                 "maybe_ran": True}, status_code=400)
         except actions.ActionError as e:
             event(what, card_id, "failed")
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
@@ -312,7 +321,7 @@ def create_app(cfg: config.Config | None = None, token: str | None = None,
             return JSONResponse({"ok": False, "error": "missing confirmation (expect)"},
                                 status_code=400)
         try:
-            runner = actions.Runner.from_config(settings.strict())
+            runner = actions.Runner.from_config(settings.strict(), interactive=interactive)
         except config.ConfigError as e:
             return JSONResponse({"ok": False, "error": _config_error(e)}, status_code=503)
         try:
@@ -463,7 +472,7 @@ def serve(cfg: config.Config | None = None, host: str = "127.0.0.1", port: int =
     import uvicorn
 
     token = secrets.token_urlsafe(24)
-    app = create_app(None, token, cookie=f"{COOKIE}_{port}",
+    app = create_app(None, token, cookie=f"{COOKIE}_{port}", interactive=True,
                      hosts=frozenset({f"127.0.0.1:{port}", f"localhost:{port}"}))
     url = f"http://{host}:{port}/?t={token}"
     print(f"Dashboard: {url}\n(Only this Mac can reach it. Ctrl-C to stop.)", flush=True)

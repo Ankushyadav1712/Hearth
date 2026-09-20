@@ -51,8 +51,9 @@ class Blocked(ActionError):
 
 
 class Uncertain(ActionError):
-    """It may have run: the app was asked and never answered (a timeout). The card is marked
-    failed, and putting it back asks for confirmation, because the action may have happened."""
+    """It may have run: the app answered once and then something went wrong, or it never
+    answered at all (a timeout). The card is marked failed, and putting it back asks first,
+    because the reminder, event or draft may already be there."""
 
 
 # --- parameter schema -----------------------------------------------------------------------
@@ -393,8 +394,8 @@ class Runner:
         except subprocess.TimeoutExpired as e:
             raise Uncertain("the app did not respond") from e
         if proc.returncode != 0:
-            message, blocked = _apple_error(proc.stderr, app, interactive=self.interactive)
-            raise (Blocked if blocked else ActionError)(message)
+            message, kind = _apple_error(proc.stderr, app, interactive=self.interactive)
+            raise {"blocked": Blocked, "uncertain": Uncertain}.get(kind, ActionError)(message)
         return proc.stdout.strip()
 
     # The errors below say what failed in fixed words: an exception's own text would carry the
@@ -447,28 +448,42 @@ class Runner:
 DENIED = re.compile(r"\(-174[34]\)|\(-1719\)|not authorized to send apple events", re.I)
 
 
-def _apple_error(stderr: str, app: str = "the app", interactive: bool = False) -> tuple[str, bool]:
-    """What to tell the user, and whether macOS refused before anything could happen."""
+def _apple_error(stderr: str, app: str = "the app",
+                 interactive: bool = False) -> tuple[str, str]:
+    """What to tell the user, and what kind of failure it was:
+
+    blocked    macOS refused before the app had done anything: nothing ran.
+    uncertain  the app had answered: whatever failed next, something may already be there.
+    failed     it never got that far, and it wasn't a refusal (the app wouldn't start...).
+    """
+    import os
+
     from .sources.base import fda_app
 
-    reached = REACHED in (stderr or "")
-    text = " ".join((stderr or "").replace(REACHED, "").split())
+    # Said by every script as soon as the app answers; only before that can nothing have run.
+    reached = any(line.strip() == REACHED for line in (stderr or "").splitlines())
+    text = " ".join(line for line in (stderr or "").splitlines()
+                    if line.strip() != REACHED).strip()
+    text = " ".join(text.split())
     if DENIED.search(text) and not reached:
         # Permission belongs to whatever started Hearth: a terminal, or under launchd (the
         # nightly job, the menu bar's helper) the Python app itself. macOS often won't even
         # offer the choice for the latter: there is then nothing to switch on in Settings, and
         # the way through is a terminal, whose own permission covers it.
         if interactive:
-            return (f"macOS blocked this. Allow {fda_app()} to control {app} in System Settings "
-                    "→ Privacy & Security → Automation, then try again.", True)
+            who = fda_app() if os.environ.get("TERM_PROGRAM") else \
+                "the terminal app you ran this from"
+            return (f"macOS blocked this. Allow {who} to control {app} in System Settings "
+                    "→ Privacy & Security → Automation, then try again.", "blocked")
         return (f"macOS won't let Hearth's background helper control {app}. Run this one in a "
                 "terminal instead, where your terminal's own permission covers it "
                 f"(or allow {fda_app()} under System Settings → Privacy & Security → "
-                "Automation, if it's listed there).", True)
-    if DENIED.search(text):
-        # It had already answered once, so something may have been made before it stopped.
-        return (f"{app} stopped part-way: check it before trying again ({text[:120]})", False)
-    return (text[:200] or "the app reported an error", False)
+                "Automation, if it's listed there).", "blocked")
+    if reached:
+        # It had answered once, so something may have been made before it stopped.
+        return (f"{app} stopped part-way, so check it before trying again "
+                f"({text[:120] or 'no reason given'})", "uncertain")
+    return (text[:200] or "the app reported an error", "failed")
 
 
 REMINDER_SCRIPT = """

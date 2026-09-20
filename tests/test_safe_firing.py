@@ -117,15 +117,19 @@ def test_a_gmail_draft_says_it_travels_to_google():
 
 def test_automation_errors_say_what_to_do_about_them(monkeypatch):
     monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
-    text, blocked = actions._apple_error("execution error: Not authorized (-1743)", "Reminders",
-                                         interactive=True)
-    assert blocked and "iTerm" in text and "control Reminders" in text
-    monkeypatch.delenv("TERM_PROGRAM")
-    text, blocked = actions._apple_error("(-1743)", "Calendar")      # the menu bar's helper
-    assert blocked and "Run this one in a terminal" in text and "control Calendar" in text
-    assert "the Python app at" in text                  # in case macOS does list it
-    text, blocked = actions._apple_error("execution error: it went wrong (-42)", "Mail")
-    assert not blocked and "it went wrong" in text
+    text, kind = actions._apple_error("execution error: Not authorized (-1743)", "Reminders",
+                                      interactive=True)
+    assert kind == "blocked" and "iTerm" in text and "control Reminders" in text
+    monkeypatch.delenv("TERM_PROGRAM")                  # a plain shell: no terminal to name
+    text, kind = actions._apple_error("(-1743)", "Reminders", interactive=True)
+    assert kind == "blocked" and "the terminal app you ran this from" in text
+    text, kind = actions._apple_error("(-1743)", "Calendar")         # the menu bar's helper
+    assert kind == "blocked" and "Run this one in a terminal" in text
+    assert "control Calendar" in text and "the Python app at" in text
+    text, kind = actions._apple_error("execution error: it went wrong (-42)", "Mail")
+    assert kind == "failed" and "it went wrong" in text
+    text, kind = actions._apple_error(f"{actions.REACHED}\nerror: no calendar (-1728)", "Calendar")
+    assert kind == "uncertain" and "stopped part-way" in text
 
 
 def fake_osascript(monkeypatch, stderr, code=1):
@@ -136,22 +140,28 @@ def fake_osascript(monkeypatch, stderr, code=1):
     monkeypatch.setattr(actions.subprocess, "run", run)
 
 
-@pytest.mark.parametrize("stderr, blocked", [
-    ("execution error: Not authorized to send Apple events to Reminders. (-1743)", True),
-    ("execution error: Not authorized to send Apple events to Reminders.", True),
-    ("execution error: osascript is not allowed assistive access. (-1719)", True),
+@pytest.mark.parametrize("stderr, kind", [
+    ("execution error: Not authorized to send Apple events to Reminders. (-1743)", "blocked"),
+    ("execution error: Not authorized to send Apple events to Reminders.", "blocked"),
+    ("execution error: osascript is not allowed assistive access. (-1719)", "blocked"),
     # The app answered first: whatever went wrong after that, something may have happened.
-    (f"{actions.REACHED}\nexecution error: Not authorized (-1743)", False),
-    # An app quoting the card's own words back is not a permission problem.
+    (f"{actions.REACHED}\nexecution error: Not authorized (-1743)", "uncertain"),
+    (f"{actions.REACHED}\nexecution error: Reminders got an error (-10006)", "uncertain"),
+    # An app quoting the card's own words back is not a permission problem, and a card whose
+    # own text says "hearth:reached" hasn't reached anything (the marker stands on its own line).
     ('execution error: Reminders got an error: Can\'t set body of reminder 1 to '
-     '"Ask HR why overtime is not allowed". (-10006)', False),
-    ("execution error: Reminders got an error: AppleEvent timed out. (-1712)", False),
+     '"Ask HR why overtime is not allowed". (-10006)', "failed"),
+    ('execution error: Reminders got an error: Can\'t set body to "hearth:reached". (-1743)',
+     "blocked"),
+    ("execution error: Reminders got an error: AppleEvent timed out. (-1712)", "failed"),
 ])
-def test_only_a_refusal_before_anything_happened_counts_as_blocked(monkeypatch, stderr, blocked):
+def test_what_kind_of_failure_it_was(monkeypatch, stderr, kind):
     fake_osascript(monkeypatch, stderr)
     with pytest.raises(actions.ActionError) as refused:
         actions.Runner().osascript("script", ["x"], app="Reminders")
-    assert isinstance(refused.value, actions.Blocked) is blocked
+    got = ("blocked" if isinstance(refused.value, actions.Blocked)
+           else "uncertain" if isinstance(refused.value, actions.Uncertain) else "failed")
+    assert got == kind
 
 
 def test_every_script_says_when_the_app_has_answered():
@@ -170,10 +180,11 @@ def test_a_refused_card_stays_waiting_but_a_half_done_one_does_not(store, tmp_pa
         cards.fire(store, refused, actions.Runner(kb_dir=tmp_path))
     assert store.get_card(refused)["status"] == "pending"
     fake_osascript(monkeypatch, f"{actions.REACHED}\nexecution error: Not authorized (-1743)")
-    with pytest.raises(actions.ActionError) as failed:
+    with pytest.raises(actions.Uncertain):
         cards.fire(store, part_way, actions.Runner(kb_dir=tmp_path))
-    assert not isinstance(failed.value, actions.Blocked)
-    assert store.get_card(part_way)["status"] == "failed"      # never offered again by itself
+    half = store.get_card(part_way)
+    assert half["status"] == "failed"                  # never offered again by itself
+    assert half["result"].startswith(cards.MAYBE_RAN)  # and putting it back asks first
 
 
 def test_an_action_that_never_answered_is_marked_as_maybe_run(store, tmp_path, monkeypatch):
@@ -268,13 +279,16 @@ def test_two_fires_at_once_run_the_action_once(store, tmp_path, monkeypatch):
     assert store.get_card(card_id)["status"] == "done"
 
 
-def test_a_crash_inside_the_action_leaves_the_card_failed_not_half_run(store, tmp_path):
+def test_a_crash_inside_the_action_leaves_the_card_failed_and_says_it_may_have_run(store,
+                                                                                   tmp_path):
     card_id = seed(store)
     with pytest.raises(RuntimeError):
         cards.fire(store, card_id, Counting(tmp_path, fail=RuntimeError("boom")))
     card = store.get_card(card_id)
     assert card["status"] == "failed" and "boom" not in (card["result"] or "")
-    assert store.recent("audit")[0]["outcome"] == "failed: RuntimeError"
+    # It stopped in the middle, so the note may already be there: putting it back asks first.
+    assert card["result"].startswith(cards.MAYBE_RAN) and "RuntimeError" in card["result"]
+    assert store.recent("audit")[0]["outcome"] == f"{cards.MAYBE_RAN} RuntimeError"
 
 
 def test_a_dry_run_does_not_claim(store, tmp_path):
