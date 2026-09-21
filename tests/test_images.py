@@ -78,6 +78,11 @@ class FakeVision:
         return self.descriptions.get(path.name)
 
 
+def newest(cursor):
+    """The newest image this source has read, out of the two marks its cursor carries."""
+    return images.marks(cursor)[0]
+
+
 def img(folder: Path, name: str, size: int = 20_000, t: float | None = None) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     p = folder / name
@@ -112,7 +117,7 @@ def test_screenshot_text_becomes_an_item(docs):
     assert item.text == f"Image: {p.name}\nFolder: Documents\nText in the image:\n{TEXT}"
     assert item.meta == {"path": str(p), "method": "ocr"}
     assert item.ts == pytest.approx(max(p.stat().st_mtime, p.stat().st_ctime))
-    assert float(batch.cursor) == pytest.approx(item.ts)
+    assert newest(batch.cursor) == pytest.approx(item.ts)
     assert base.sane_ts(item.ts)
 
 
@@ -168,7 +173,7 @@ def test_tiny_files_do_not_move_the_cursor(docs):
     img(docs, "real.png", t=t - 100)
     img(docs, "icon.png", size=500, t=t + 100)
     batch = source(docs, FakeOcr({"real.png": TEXT})).read(None)
-    assert float(batch.cursor) < t + 100
+    assert newest(batch.cursor) < t + 100
 
 
 def test_library_is_never_read(hearth_home):
@@ -312,7 +317,7 @@ def test_vision_model_not_pulled_passes_over_little_text(docs):
     src = source(docs, FakeOcr(), vision)
     batch = src.read(None)
     assert batch.items == [] and src.stats["no_model"] == 3
-    assert float(batch.cursor) == pytest.approx(t + 2)
+    assert newest(batch.cursor) == pytest.approx(t + 2)
     assert vision.checks == 0
     assert batch.notes == ["3 image(s) had too little text to read; `ollama pull gemma3:4b` "
                            "lets Hearth describe new ones."]
@@ -432,14 +437,39 @@ def test_ocr_unavailable_with_empty_reason(docs):
     assert str(e.value) == "OCR unavailable: OcrUnavailable"
 
 
-def test_nothing_new_never_starts_ocr(docs):
+def test_nothing_new_and_nothing_older_never_starts_ocr(docs):
+    """Text recognition costs something to start, so a run with nothing to read must not."""
     ocr = FakeOcr(unavailable="would fail")
     src = source(docs, ocr)
     docs.mkdir()
     assert src.read(None).items == []
     img(docs, "old.png", t=1_000_000)
-    assert src.read(repr(2_000_000_000.0)).items == []
+    caught_up = images.dump_marks(2_000_000_000.0, 0.0)      # been back further than any image
+    assert src.read(caught_up).items == []
     assert ocr.batches == []
+
+
+def test_a_run_with_nothing_new_reaches_further_back(docs):
+    """The first run takes the newest images; the runs after it reach back a slice at a time,
+    so images older than the day Hearth was installed are read rather than lost."""
+    t = time.time()
+    for i in range(5):
+        img(docs, f"shot{i}.png", t=t + i * 100)          # shot4 is the newest
+    ocr = FakeOcr({f"shot{i}.png": TEXT for i in range(5)})
+    src = source(docs, ocr, limit=2)
+
+    first = src.read(None)
+    assert [i.title for i in first.items] == ["shot3.png", "shot4.png"]   # the two newest
+    assert "3 older image(s) still to catch up" in " ".join(first.notes)
+
+    second = src.read(first.cursor)                                       # nothing new since
+    assert [i.title for i in second.items] == ["shot2.png", "shot1.png"]  # the next two down
+    third = src.read(second.cursor)
+    assert [i.title for i in third.items] == ["shot0.png"]
+    assert third.notes == []                                              # caught up, and quiet
+
+    fourth = src.read(third.cursor)
+    assert fourth.items == [] and ocr.batches[-1] == ["shot0.png"]        # no further reading
 
 
 # --- change detection -----------------------------------------------------------------------
@@ -452,7 +482,7 @@ def test_first_run_takes_the_newest_and_jumps_the_cursor(docs):
     batch = source(docs, ocr, limit=2).read(None)
     assert [i.title for i in batch.items] == ["new.png", "newest.png"]   # oldest first
     assert ocr.batches == [["new.png", "newest.png"]]
-    assert float(batch.cursor) == pytest.approx(t + 30)
+    assert newest(batch.cursor) == pytest.approx(t + 30)
 
 
 def test_incremental_reads_only_newer_images_oldest_first(docs):
@@ -464,12 +494,12 @@ def test_incremental_reads_only_newer_images_oldest_first(docs):
     cursor = src.read(None).cursor
     assert src.read(cursor).items == [] and src.read(cursor).cursor == cursor
     for i, n in enumerate(names):
-        img(docs, n, t=float(cursor) + 10 + i)
+        img(docs, n, t=newest(cursor) + 10 + i)
     first = src.read(cursor)
     second = src.read(first.cursor)
     assert [i.title for i in first.items] == ["b.png", "a.png"]
     assert [i.title for i in second.items] == ["c.png"]
-    assert float(second.cursor) == pytest.approx(float(cursor) + 12)
+    assert newest(second.cursor) == pytest.approx(newest(cursor) + 12)
     assert src.read(second.cursor).items == []
 
 
@@ -478,12 +508,12 @@ def test_cursor_moves_past_images_that_gave_no_item(docs):
     img(docs, "photo.jpg", t=t + 50)
     src = source(docs, FakeOcr())
     batch = src.read(repr(t))
-    assert batch.items == [] and float(batch.cursor) == pytest.approx(t + 50)
+    assert batch.items == [] and newest(batch.cursor) == pytest.approx(t + 50)
 
 
 def test_empty_folder_keeps_the_cursor(docs):
     docs.mkdir()
-    assert source(docs).read("5.0").cursor == "5.0"
+    assert images.marks(source(docs).read("5.0").cursor) == (5.0, 5.0)
     assert source(docs).read(None).cursor is None
 
 
@@ -499,7 +529,7 @@ def test_images_ocr_did_not_get_to_wait_for_the_next_run(docs):
     src = source(docs, FakeOcr({n: TEXT for n in names}, codes=codes))
     batch = src.read(repr(t - 1))
     assert [i.title for i in batch.items] == ["shot0.png"]
-    assert float(batch.cursor) == pytest.approx(t + 1)       # shot1 was tried: it's done
+    assert newest(batch.cursor) == pytest.approx(t + 1)       # shot1 was tried: it's done
     assert src.stats["waiting"] == 3
     assert "3 image(s) will be read next run" in " ".join(batch.notes)
     again = source(docs, FakeOcr({n: TEXT for n in names})).read(batch.cursor)
@@ -525,7 +555,7 @@ def test_a_waiting_image_with_the_same_time_as_a_read_one_is_not_lost(docs):
     codes = {"b.png": ocr_module.SKIPPED, "c.png": ocr_module.SKIPPED}
     first = source(docs, FakeOcr(texts, codes=codes)).read(repr(t - 10))
     # a.png and b.png share a time, in either order: the cursor must stay below both.
-    assert float(first.cursor) == pytest.approx(t - 10)
+    assert newest(first.cursor) == pytest.approx(t - 10)
     again = source(docs, FakeOcr(texts)).read(first.cursor)
     assert {i.title for i in again.items} == {"a.png", "b.png", "c.png"}
 
@@ -564,7 +594,7 @@ def test_icloud_only_images_are_left_there_and_counted_once(docs, monkeypatch):
     assert src.read(batch.cursor).notes == []                 # told once, not every run
     img(docs, "newer.png", t=t + 5)
     later = src.read(repr(t + 2))                             # online.png is older than this
-    assert later.notes == [] and src.stats["cloud_only"] == 0
+    assert not any("iCloud" in n for n in later.notes) and src.stats["cloud_only"] == 0
     assert local.exists()
 
 
@@ -625,7 +655,7 @@ def test_future_dated_image_does_not_block_the_cursor(docs):
     src = source(docs, FakeOcr({"wrong-clock.png": TEXT, "shot.png": TEXT}), now=now)
     batch = src.read(None)
     assert [i.title for i in batch.items] == ["shot.png"]
-    assert float(batch.cursor) < now + 1 and src.stats["future"] == 1
+    assert newest(batch.cursor) < now + 1 and src.stats["future"] == 1
     later = source(docs, FakeOcr({"wrong-clock.png": TEXT}), now=now + 10 * 86400)
     assert [i.title for i in later.read(batch.cursor).items] == ["wrong-clock.png"]
 
@@ -720,7 +750,7 @@ def test_the_cursor_never_passes_the_scan_time(docs):
     src = source(docs, FakeOcr({"from-camera.jpg": TEXT, "shot.png": TEXT}), now=now)
     batch = src.read(repr(now - 1000))
     assert [i.title for i in batch.items] == ["from-camera.jpg"]
-    assert float(batch.cursor) == pytest.approx(now)
+    assert newest(batch.cursor) == pytest.approx(now)
     img(docs, "shot.png", t=now + 2)
     later = source(docs, FakeOcr({"from-camera.jpg": TEXT, "shot.png": TEXT}), now=now + 3600)
     assert "shot.png" in {i.title for i in later.read(batch.cursor).items}

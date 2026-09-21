@@ -17,6 +17,7 @@ can stop just before the first image it didn't read, and the next run starts the
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -43,6 +44,33 @@ FUTURE_SLACK = 600              # a change time further ahead than this waits un
 NOT_THERE = frozenset({MISSING, NO_ACCESS, NOT_DOWNLOADED})   # no use asking the vision model
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def marks(cursor: str | None) -> tuple[float | None, float | None]:
+    """Where this source has got to: the newest image read, and how far back it has reached.
+
+    A cursor written before there were two marks is a single time, and says nothing about how
+    far back the source had been. Reaching back therefore starts from that time, so a few
+    images that were already read are read once more and recognised as unchanged.
+    """
+    if not cursor:
+        return None, None
+    try:
+        data = json.loads(cursor)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        since, back = data.get("since"), data.get("back")
+        return (float(since) if isinstance(since, (int, float)) else None,
+                float(back) if isinstance(back, (int, float)) else None)
+    try:
+        return float(cursor), float(cursor)
+    except ValueError:
+        return None, None
+
+
+def dump_marks(since: float | None, back: float | None) -> str:
+    return json.dumps({"since": since, "back": back})
 
 
 def meaningful_chars(text: str) -> int:
@@ -156,13 +184,14 @@ class ImagesSource(Source):
     def read(self, cursor: str | None) -> Batch:
         self.stats = Counter(library_roots=self.library_roots)
         self._vision_ok = None
-        since = None if cursor is None else float(cursor)
+        since, back = marks(cursor)
         now = time.time() if self.now is None else self.now
         images = self.candidates(now)
         self.stats["candidates"] = len(images)
-        if since is None:
-            # First run: the newest images matter most; older ones beyond the cap are
-            # intentionally never read. They're still handled oldest first (see below).
+        first_run = since is None
+        if first_run:
+            # First run: the newest images matter most, so they are read first. The rest are
+            # reached a slice at a time by the runs that follow.
             chosen = sorted(images, key=lambda f: f[1], reverse=True)[: self.limit][::-1]
             final = max((t for _, t, _ in images), default=None)
             complete = True
@@ -183,7 +212,28 @@ class ImagesSource(Source):
             complete = False
         final, self.stats["cloud_only"] = pass_cloud_only(self._cloud, since, final, complete)
         final = settle(final, now)
-        return Batch(items, cursor if final is None else repr(final), self.notes())
+        read_now = chosen if stop is None else chosen[:stop]
+        if first_run:
+            # How far back this source has been is only ever what it really read.
+            back = min((t for _, t, _ in read_now), default=None)
+        elif not chosen and back is not None:
+            # Nothing new, so reach further back: the newest of the images never been to, read
+            # from the newest down, so that what has been read stays in one piece.
+            older = sorted((f for f in images if f[1] < back), key=lambda f: f[1], reverse=True)
+            slice_ = older[: self.limit]
+            self.stats["chosen"] = len(slice_)
+            items, stop = self._items(slice_) if slice_ else ([], None)
+            reached = slice_ if stop is None else slice_[:stop]
+            if stop is not None:
+                self.stats["waiting"] = len(slice_) - stop
+            if reached:
+                back = min(t for _, t, _ in reached)
+        if back is not None:
+            self.stats["behind"] = sum(1 for f in images if f[1] < back)
+        if final is None and back is None:
+            return Batch(items, cursor, self.notes())      # nothing read yet: start over
+        return Batch(items, dump_marks(final if final is not None else since, back),
+                     self.notes())
 
     def notes(self) -> list[str]:
         """Plain-language lines for the run summary: counts only, never names."""
@@ -199,6 +249,9 @@ class ImagesSource(Source):
             notes.append(f"{n} image(s) couldn't be read or described.")
         if n := self.stats["waiting"]:
             notes.append(f"text recognition stopped early; {n} image(s) will be read next run.")
+        if n := self.stats["behind"]:
+            notes.append(f"{n} older image(s) still to catch up: the next run reaches further "
+                         "back.")
         return notes
 
     def _items(self, chosen: list[tuple[Path, float, Path]]) -> tuple[list[Item], int | None]:
