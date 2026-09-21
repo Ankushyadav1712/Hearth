@@ -17,7 +17,6 @@ can stop just before the first image it didn't read, and the next run starts the
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -30,8 +29,8 @@ from ..ocr import (MISSING, NO_ACCESS, NOT_DOWNLOADED, SKIPPED, OcrEngine, OcrRe
                    OcrUnavailable)
 from ..vision import VisionDescriber
 from .base import AVAILABLE, NEEDS_FDA, NOT_FOUND, Batch, Item, Source, SourceUnavailable, clip
-from .files import (blocked_note, changed_at, cloud_note, pass_cloud_only, settle, take,
-                    walk)
+from .files import (blocked_note, changed_at, cloud_note, dump_marks, marks,
+                    pass_cloud_only, settle, take, walk)
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp", ".gif", ".tif",
                         ".tiff"})
@@ -44,33 +43,6 @@ FUTURE_SLACK = 600              # a change time further ahead than this waits un
 NOT_THERE = frozenset({MISSING, NO_ACCESS, NOT_DOWNLOADED})   # no use asking the vision model
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-
-
-def marks(cursor: str | None) -> tuple[float | None, float | None]:
-    """Where this source has got to: the newest image read, and how far back it has reached.
-
-    A cursor written before there were two marks is a single time, and says nothing about how
-    far back the source had been. Reaching back therefore starts from that time, so a few
-    images that were already read are read once more and recognised as unchanged.
-    """
-    if not cursor:
-        return None, None
-    try:
-        data = json.loads(cursor)
-    except ValueError:
-        data = None
-    if isinstance(data, dict):
-        since, back = data.get("since"), data.get("back")
-        return (float(since) if isinstance(since, (int, float)) else None,
-                float(back) if isinstance(back, (int, float)) else None)
-    try:
-        return float(cursor), float(cursor)
-    except ValueError:
-        return None, None
-
-
-def dump_marks(since: float | None, back: float | None) -> str:
-    return json.dumps({"since": since, "back": back})
 
 
 def meaningful_chars(text: str) -> int:

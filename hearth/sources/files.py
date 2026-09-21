@@ -7,6 +7,7 @@ hidden folders and dependency trees are skipped entirely.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -86,6 +87,33 @@ def walk(root: Path, max_depth: int = MAX_DEPTH, exts: frozenset[str] | set[str]
                 yield Path(e.path), st
             except OSError:
                 continue
+
+
+def marks(cursor: str | None) -> tuple[float | None, float | None]:
+    """Where this source has got to: the newest image read, and how far back it has reached.
+
+    A cursor written before there were two marks is a single time, and says nothing about how
+    far back the source had been. Reaching back therefore starts from that time, so a few
+    images that were already read are read once more and recognised as unchanged.
+    """
+    if not cursor:
+        return None, None
+    try:
+        data = json.loads(cursor)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        since, back = data.get("since"), data.get("back")
+        return (float(since) if isinstance(since, (int, float)) else None,
+                float(back) if isinstance(back, (int, float)) else None)
+    try:
+        return float(cursor), float(cursor)
+    except ValueError:
+        return None, None
+
+
+def dump_marks(since: float | None, back: float | None) -> str:
+    return json.dumps({"since": since, "back": back})
 
 
 def take(fresh: list, limit: int, when=lambda f: f[1]) -> list:
@@ -187,6 +215,7 @@ class FilesSource(Source):
     def __init__(self, cfg: config.SourceConfig, now: float | None = None):
         self.roots = [config.expand(p) for p in cfg.paths]
         self.limit = cfg.max_files_per_run
+        self.days = max(0, cfg.days)        # how far back reaching back is allowed to go
         self.now = now                  # the scan's clock; tests set it
 
     def status(self) -> str:
@@ -224,12 +253,17 @@ class FilesSource(Source):
         now = time.time() if self.now is None else self.now
         cloud: list[tuple[Path, os.stat_result]] = []
         files = self.candidates(cloud, now)
-        since = None if cursor is None else float(cursor)
+        since, back = marks(cursor)
+        if back is None and since is not None:
+            back = since          # an older cursor, or a run that moved only the forward mark
+        floor = now - self.days * 86400 if self.days else None
         if since is None:
-            # First run: the newest files matter most. The cursor jumps to the newest
-            # timestamp, so older files beyond the cap are intentionally never read.
-            chosen = sorted(files, key=lambda f: f[1], reverse=True)[: self.limit]
+            # First run: the newest documents matter most, and the rest are reached a slice at
+            # a time by the runs that follow. `take` so that the cap never splits a group of
+            # documents sharing a change time, which would strand the rest of the group.
+            chosen = take(sorted(files, key=lambda f: f[1], reverse=True), self.limit)
             new_cursor = max((t for _, t in files), default=None)
+            back = min((t for _, t in chosen), default=None)
             complete = True
         else:
             fresh = sorted((f for f in files if f[1] > since), key=lambda f: f[1])
@@ -242,6 +276,20 @@ class FilesSource(Source):
         notes = cloud_note(left, "document")
         if new_cursor is None:
             return Batch([], cursor, notes)
+
+        if not chosen and back is not None:
+            # Nothing new, so reach further back — no further than `days`, which is what the
+            # setting means here: how much of the past is worth reading at all.
+            older = sorted((f for f in files if f[1] < back and (floor is None or f[1] >= floor)),
+                           key=lambda f: f[1], reverse=True)
+            chosen = take(older, self.limit)
+            if chosen:
+                back = min(t for _, t in chosen)
+        if back is not None:
+            behind = sum(1 for _, t in files if t < back and (floor is None or t >= floor))
+            if behind:
+                notes.append(f"{behind} older document(s) still to catch up: the next run "
+                             "reaches further back.")
 
         items, blocked = [], 0
         for path, changed in chosen:
@@ -263,4 +311,5 @@ class FilesSource(Source):
                 ts=changed,
                 meta={"path": str(path), "ext": path.suffix.lower()},
             ))
-        return Batch(items, repr(new_cursor), notes + blocked_note(blocked, "document"))
+        return Batch(items, dump_marks(new_cursor, back),
+                     notes + blocked_note(blocked, "document"))
