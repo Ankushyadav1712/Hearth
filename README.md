@@ -131,8 +131,9 @@ the calendar", so Hearth suggests preparing for them rather than creating duplic
 
 **Images** are off until you enable `[sources.images]`. Each run reads up to 100
 `.png .jpg .heic .webp .gif .tiff` files: the newest ones on the first run, then new ones in
-the order they arrived (icons and thumbnails under 10 KB, anything in `~/Library` and the Photos
-library are skipped). The text is read by a small Swift helper that
+the order they arrived, and when there are no new ones it reaches further back — a slice a
+run — until every image in those folders has been read once (icons and thumbnails under 10 KB,
+anything in `~/Library` and the Photos library are skipped). The text is read by a small Swift helper that
 Hearth compiles on your Mac from `hearth/native/ocr.swift` the first time (about 20 s; nothing
 is downloaded). Images with little text, such as photos and diagrams, go to the image model
 instead, which writes a sentence or two about them; without that model they are passed over,
