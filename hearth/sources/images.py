@@ -185,6 +185,11 @@ class ImagesSource(Source):
         self.stats = Counter(library_roots=self.library_roots)
         self._vision_ok = None
         since, back = marks(cursor)
+        if back is None and since is not None:
+            # A run once moved the forward mark without reading anything (images that were only
+            # in iCloud, say). Without this, there would be no mark to reach back from and
+            # everything older would stay out of reach.
+            back = since
         now = time.time() if self.now is None else self.now
         images = self.candidates(now)
         self.stats["candidates"] = len(images)
@@ -192,7 +197,10 @@ class ImagesSource(Source):
         if first_run:
             # First run: the newest images matter most, so they are read first. The rest are
             # reached a slice at a time by the runs that follow.
-            chosen = sorted(images, key=lambda f: f[1], reverse=True)[: self.limit][::-1]
+            # `take` again: the cap must not land inside a group of images sharing a change
+            # time, or the rest of that group would sit exactly on the mark below, out of
+            # reach of both what comes after it and what reaches back below it.
+            chosen = take(sorted(images, key=lambda f: f[1], reverse=True), self.limit)[::-1]
             final = max((t for _, t, _ in images), default=None)
             complete = True
         else:
@@ -214,8 +222,9 @@ class ImagesSource(Source):
         final = settle(final, now)
         read_now = chosen if stop is None else chosen[:stop]
         if first_run:
-            # How far back this source has been is only ever what it really read.
-            back = min((t for _, t, _ in read_now), default=None)
+            # How far back this source has been is only ever what it really read. A first run
+            # that recorded nothing starts over entirely, marks and all.
+            back = None if final is None else min((t for _, t, _ in read_now), default=None)
         elif not chosen and back is not None:
             # Nothing new, so reach further back: the newest of the images never been to, read
             # from the newest down, so that what has been read stays in one piece.

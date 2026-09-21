@@ -437,24 +437,38 @@ def test_ocr_unavailable_with_empty_reason(docs):
     assert str(e.value) == "OCR unavailable: OcrUnavailable"
 
 
-def test_older_images_sharing_one_time_are_never_left_behind(docs):
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_older_images_sharing_one_time_are_never_left_behind(docs, limit):
     """Images copied together, or unpacked from an archive, share a change time to the last
-    decimal. The mark lands below the whole group, so a slice that ends inside one has to take
-    the rest of it: otherwise the tail sits just above the mark and is never reached again."""
+    decimal. Every cap that can land inside such a group has to take the rest of it: whatever
+    is left sits exactly on the mark, out of reach of both what comes after it and what reaches
+    back below it. All three caps are tried here, because the first run has its own."""
     t = time.time() + 300                                  # ahead of ctime, so the times tie
     img(docs, "newest.png", t=t + 100)
     for i in range(3):
         img(docs, f"same{i}.png", t=t)
     names = ["newest.png", "same0.png", "same1.png", "same2.png"]
-    src = source(docs, FakeOcr({n: TEXT for n in names}), limit=1)
+    src = source(docs, FakeOcr({n: TEXT for n in names}), limit=limit)
 
     seen, cursor = [], None
-    for _ in range(6):
+    for _ in range(8):
         batch = src.read(cursor)
         seen += [i.title for i in batch.items]
         cursor = batch.cursor
     assert sorted(seen) == sorted(names)                   # every one of them, none twice
     assert len(seen) == len(set(seen))
+
+
+def test_a_forward_mark_without_a_mark_behind_it_can_still_reach_back(docs):
+    """A run can move the forward mark while reading nothing — images that were only in iCloud,
+    say. The mark behind must not be left empty, or everything older stays out of reach."""
+    t = time.time() + 300
+    for i in range(3):
+        img(docs, f"shot{i}.png", t=t + i)
+    src = source(docs, FakeOcr({f"shot{i}.png": TEXT for i in range(3)}))
+    only_forward = images.dump_marks(t + 2, None)          # as such a run would leave it
+    read = src.read(only_forward)
+    assert {i.title for i in read.items} == {"shot0.png", "shot1.png"}   # reached back
 
 
 class StopsOnce(FakeOcr):
