@@ -702,6 +702,12 @@ def validate(name: str, params) -> dict:
     return get(name).validate(params)
 
 
+def needs(name: str, field: str) -> bool:
+    """Does this action require this parameter? (An unknown action requires nothing.)"""
+    action = ACTIONS.get(name)
+    return bool(action) and any(f.name == field and f.required for f in action.fields)
+
+
 def shown(name: str, params: dict) -> dict:
     """The parameters as they will run (validated and cleaned), for display. A card that would
     be refused is still shown, with invisible characters removed."""

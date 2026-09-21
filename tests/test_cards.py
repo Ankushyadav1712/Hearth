@@ -85,6 +85,54 @@ def test_valid_proposal(store):
     assert len(p.sources) == 2 and p.sources[0].startswith("files:")
 
 
+def test_a_proposal_that_left_the_title_out_of_its_action_keeps_it(store):
+    """A small model writes the title once, at the top, and leaves the action's own out — four
+    proposals in one real run were lost that way. They are the same words, and the user sees
+    them in full before anything runs."""
+    seed(store)
+    raw = reply(card(title="Send the signed lease back", sources=[1],
+                     action_type="create_reminder", params={"due": "2026-10-05 09:00"}))
+    proposals, dropped = cards.parse(raw, cards.entries(store))
+    assert dropped == []
+    [p] = proposals
+    assert p.params == {"title": "Send the signed lease back", "due": "2026-10-05 09:00"}
+
+
+def test_a_title_the_action_did_give_is_left_alone(store):
+    seed(store)
+    raw = reply(card(title="Card title", sources=[1], action_type="create_reminder",
+                     params={"title": "Its own title"}))
+    [p], _ = cards.parse(raw, cards.entries(store))
+    assert p.params["title"] == "Its own title"
+
+
+def test_no_title_is_invented_for_an_action_that_takes_none(store):
+    """Only a missing required title is filled in, and only from the card's own."""
+    seed(store)
+    raw = reply(card(title="Open the portal", sources=[1], action_type="open_url",
+                     params={"url": "https://example.com"}))
+    [p], _ = cards.parse(raw, cards.entries(store))
+    assert p.params == {"url": "https://example.com"}
+
+
+def test_anything_else_missing_is_still_dropped(store):
+    seed(store)
+    raw = reply(card(title="A note", sources=[1], action_type="create_note", params={}))
+    proposals, dropped = cards.parse(raw, cards.entries(store))
+    assert proposals == [] and any("missing body" in d for d in dropped)
+
+
+def test_the_example_in_the_prompt_is_one_the_validator_accepts(store):
+    """The prompt shows the model a worked example. If it ever stopped being valid, the model
+    would be taught to write cards Hearth throws away."""
+    seed(store, 3)                       # the example cites entry 3
+    prompt = cards.system_prompt("2026-10-05")
+    example = prompt[prompt.rindex(chr(123) + chr(34) + "cards" + chr(34)):].strip()
+    proposals, dropped = cards.parse(example, cards.entries(store))
+    assert dropped == [] and len(proposals) == 1
+    assert proposals[0].params["title"] == "Send the signed lease back"
+
+
 @pytest.mark.parametrize("raw, reason", [
     ("not json", "not valid JSON"),
     (json.dumps({"cards": "nope"}), "no card list"),

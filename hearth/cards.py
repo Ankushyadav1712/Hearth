@@ -85,7 +85,11 @@ Actions you may propose:
 
 Return JSON: {{"cards": [{{"title": "...", "why": "...", "sources": [1, 2], \
 "action": {{"type": "...", "params": {{...}}}}}}]}}
-The title is what the user sees on the button; "why" is one sentence explaining the reason."""
+The title is what the user sees on the button; "why" is one sentence explaining the reason. The \
+action's params are its own: repeat the title inside them. For example:
+{{"cards": [{{"title": "Send the signed lease back", "why": "You said you would return it this \
+week.", "sources": [3], "action": {{"type": "create_reminder", "params": {{"title": "Send the \
+signed lease back", "due": "{today}"}}}}}}]}}"""
 
 
 @dataclass
@@ -164,6 +168,12 @@ def parse(raw: str, items: list[dict]) -> tuple[list[Proposal], list[str]]:
         if not numbers:
             dropped.append(f"{title}: cited no source entry")
             continue
+        if (isinstance(params, dict) and "title" not in params
+                and actions.needs(action_type, "title")):
+            # A small model writes the title once, at the top, and leaves the action's own out.
+            # They are the same words, and the user sees them in full before anything runs, so
+            # the proposal is worth more than the omission.
+            params = {**params, "title": title}
         try:
             clean = actions.validate(action_type, params)
         except actions.ActionError as e:
