@@ -437,6 +437,63 @@ def test_ocr_unavailable_with_empty_reason(docs):
     assert str(e.value) == "OCR unavailable: OcrUnavailable"
 
 
+def test_older_images_sharing_one_time_are_never_left_behind(docs):
+    """Images copied together, or unpacked from an archive, share a change time to the last
+    decimal. The mark lands below the whole group, so a slice that ends inside one has to take
+    the rest of it: otherwise the tail sits just above the mark and is never reached again."""
+    t = time.time() + 300                                  # ahead of ctime, so the times tie
+    img(docs, "newest.png", t=t + 100)
+    for i in range(3):
+        img(docs, f"same{i}.png", t=t)
+    names = ["newest.png", "same0.png", "same1.png", "same2.png"]
+    src = source(docs, FakeOcr({n: TEXT for n in names}), limit=1)
+
+    seen, cursor = [], None
+    for _ in range(6):
+        batch = src.read(cursor)
+        seen += [i.title for i in batch.items]
+        cursor = batch.cursor
+    assert sorted(seen) == sorted(names)                   # every one of them, none twice
+    assert len(seen) == len(set(seen))
+
+
+class StopsOnce(FakeOcr):
+    """Gives up after the first image, once, on the first batch holding more than one — then
+    reads everything. Where it gives up is then the same however the folder is walked, and the
+    giving-up is temporary, as a real timeout is."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.stopped = False
+
+    def recognize(self, paths):
+        self.batches.append([p.name for p in paths])
+        giving_up = len(paths) > 1 and not self.stopped
+        self.stopped = self.stopped or giving_up
+        return {p: (OcrResult(TEXT, 0.9) if i == 0 or not giving_up
+                    else OcrResult("", 0.0, error=ocr_module.SKIPPED))
+                for i, p in enumerate(paths)}
+
+
+def test_a_group_of_older_images_waits_together_when_recognition_stops(docs):
+    """The same rule when text recognition gives up part-way through a slice: an image left
+    unread must not be walled off by one that shares its time and was read."""
+    t = time.time() + 300
+    img(docs, "newer.png", t=t + 50)
+    for i in range(2):
+        img(docs, f"same{i}.png", t=t)                 # these two share a time exactly
+    img(docs, "newest.png", t=t + 100)
+    ocr = StopsOnce()                                  # gives up inside the pair, once
+    src = source(docs, ocr, limit=1)
+
+    seen, cursor = [], None
+    for _ in range(8):
+        batch = src.read(cursor)
+        seen += [i.title for i in batch.items]
+        cursor = batch.cursor
+    assert sorted(set(seen)) == ["newer.png", "newest.png", "same0.png", "same1.png"]
+
+
 def test_nothing_new_and_nothing_older_never_starts_ocr(docs):
     """Text recognition costs something to start, so a run with nothing to read must not."""
     ocr = FakeOcr(unavailable="would fail")
