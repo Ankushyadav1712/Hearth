@@ -431,6 +431,52 @@ def cmd_cards(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_find(args: argparse.Namespace) -> int:
+    """What Hearth already knows about something. No model, nothing fetched, nothing written
+    down: it reads what the nightly run filed."""
+    from . import sidekick
+
+    query = " ".join(args.words).strip()
+    if not query:
+        print("Say what to look for, e.g. `hearth find lease deposit`.", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    with Store() as store:
+        found = sidekick.search(store, query, kb_dir=cfg.kb_dir, limit=args.limit)
+    if not any(found.values()):
+        print(f"Nothing about {query!r} yet. Hearth knows what it has read: "
+              "`hearth sources` shows what that is.")
+        return 0
+
+    now = time.time()
+
+    def when(ts):
+        if not ts:
+            return ""
+        days = (now - ts) / 86400
+        if days < 1:
+            return time.strftime("today %H:%M", time.localtime(ts))
+        if days < 7:
+            return time.strftime("%a %H:%M", time.localtime(ts))
+        return time.strftime("%d %b", time.localtime(ts))
+
+    headings = {"card": "Waiting", "note": "Notes", "item": "Read"}
+    for kind in ("card", "note", "item"):
+        hits = found[kind]
+        if not hits:
+            continue
+        print(f"\n{headings[kind]}")
+        for hit in hits:
+            tail = {"card": f"card {hit.where} · `hearth cards show {hit.where}`",
+                    "note": hit.where,
+                    "item": hit.where + (" · sensitive" if hit.sensitive else "")}[kind]
+            print(f"  {hit.title}")
+            print(f"    {tail}{'  ·  ' + when(hit.when) if when(hit.when) else ''}")
+            if hit.snippet:
+                print(f"    {hit.snippet}")
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     with Store() as store:
         rows = store.recent("audit", args.limit)
@@ -954,6 +1000,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--failed", action="store_true", help="list the cards that failed")
     s.add_argument("--dry-run", action="store_true", help="show what would happen (fire)")
     s.set_defaults(func=cmd_cards)
+
+    s = sub.add_parser("find", help="what Hearth already knows about something")
+    s.add_argument("words", nargs="*", help="what to look for")
+    s.add_argument("-n", "--limit", type=int, default=10, help="results per section")
+    s.set_defaults(func=cmd_find)
 
     s = sub.add_parser("audit", help="every action Hearth has carried out")
     s.add_argument("-n", "--limit", type=int, default=50)

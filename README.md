@@ -177,6 +177,19 @@ Merges are stored as aliases — items are never rewritten. Old topic notes you 
 move to a hidden `.archive` folder (restored by `--reset`); notes you did edit stay, with a
 "merged into" link.
 
+**Finding what Hearth knows** — the nightly run has already read, judged and filed everything,
+so this only spends that work:
+
+```sh
+.venv/bin/hearth find lease deposit    # cards waiting, notes, and items that were kept
+```
+
+No model is consulted, nothing is fetched, and nothing about a search is written down — not the
+words, not that one happened. Ranking is fixed so you can predict it: the whole phrase in a
+name, then the phrase in a body, then every word in a name, then in a body, then any word at
+all; the more recent of two equals wins. A search over a few hundred notes takes about a quarter
+of a second, because every note's body is read from disk.
+
 ### Cards and actions
 
 ```sh
