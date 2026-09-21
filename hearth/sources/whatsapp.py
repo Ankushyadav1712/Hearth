@@ -177,6 +177,11 @@ class WhatsAppSource(Source):
                 if "ZMESSAGETYPE" in columns(conn, "ZWAMESSAGE") else ""
             )
             one_way = self._one_way(conn)
+            # The newest message in each chat, so "still to catch up" counts the chats that
+            # really have something unread rather than every chat this run did not reach.
+            newest = {pk: last or 0 for pk, last in conn.execute(
+                "SELECT ZCHATSESSION, MAX(Z_PK) FROM ZWAMESSAGE WHERE ZMESSAGEDATE > ? "
+                "GROUP BY ZCHATSESSION", (cutoff,))}
             recent = ({pk: date or 0.0 for pk, date in conn.execute(
                 "SELECT Z_PK, ZLASTMESSAGEDATE FROM ZWACHATSESSION")}
                 if "ZLASTMESSAGEDATE" in columns(conn, "ZWACHATSESSION") else {})
@@ -192,7 +197,8 @@ class WhatsAppSource(Source):
                 floor = min(since.get(chat.key, int(cutoff)), int(cutoff))
                 since[chat.key] = floor
                 if len(items) >= self.limit:
-                    waiting += 1              # its turn next run: its cursor is left alone
+                    if newest.get(pk, 0) > seen.get(chat.key, 0):
+                        waiting += 1          # its turn next run: its cursor is left alone
                     continue
                 rows = conn.execute(
                     f"""SELECT m.Z_PK, m.ZISFROMME, m.ZTEXT, m.ZMESSAGEDATE, m.ZFROMJID,

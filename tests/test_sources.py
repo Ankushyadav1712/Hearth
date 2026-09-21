@@ -848,6 +848,26 @@ def test_a_backlog_is_read_over_several_runs_and_says_so(wa_db):
     assert runs >= 3                                        # and taken a chat at a time
 
 
+def test_the_catch_up_count_is_chats_with_something_unread(wa_db):
+    """The number people read to know how long a catch-up will take. Counting every chat a run
+    did not reach overstates it: a chat it skipped usually has nothing new in it at all."""
+    cursor = None
+    for _ in range(4):                                  # read every chat through
+        batch = wa_mode("everything", wa_db, max_items=1).read(cursor)
+        cursor = batch.cursor
+    assert batch.notes == []
+
+    conn = sqlite3.connect(wa_db)                       # one new message, in one chat only
+    conn.execute("INSERT INTO ZWAMESSAGE VALUES (?,?,?,?,?,?,?,?)",
+                 (99, 1, 0, "one new line", base.to_apple_time(NOW), None, None, 0))
+    conn.commit()
+    conn.close()
+
+    batch = wa_mode("everything", wa_db, max_items=1).read(cursor)
+    assert [i.meta["chat"] for i in batch.items] == ["Sam"]     # the cap is reached on that one
+    assert batch.notes == []                    # and the chats it skipped have nothing unread
+
+
 def test_a_long_chat_is_read_a_slice_at_a_time(wa_db, monkeypatch):
     monkeypatch.setattr(whatsapp, "MESSAGES_PER_RUN", 1)
     first = wa_mode("listed", wa_db, include_chats=["Sam"]).read(None)
