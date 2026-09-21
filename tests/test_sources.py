@@ -224,7 +224,84 @@ def test_files_reads_supported_documents(docs):
     assert "Invoice total" in by_name["invoice.pdf"].text
     assert by_name["lisbon.md"].kind == "file"
     assert by_name["lisbon.md"].key == str(docs / "Trips" / "lisbon.md")
-    assert float(batch.cursor) >= max(i.ts for i in batch.items)
+    assert files.marks(batch.cursor)[0] >= max(i.ts for i in batch.items)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_files_reach_back_until_everything_has_been_read_once(tmp_path, limit):
+    """The first run takes the newest documents; the runs after it reach further back, a slice
+    at a time, so nothing in the folder is left unread for ever. Every cap is tried, because a
+    cap landing inside a group of documents sharing a change time would strand the rest."""
+    root = tmp_path / "Documents"
+    root.mkdir()
+    base = time.time() + 300
+    for i in range(6):
+        doc = root / f"doc{i}.md"
+        doc.write_text(f"Document {i}, long enough to be worth keeping at all.")
+        os.utime(doc, (base + i, base + i))
+    src = files_source(root, limit=limit, now=base + 1000)
+
+    seen, cursor = [], None
+    for _ in range(10):
+        batch = src.read(cursor)
+        seen += [i.title for i in batch.items]
+        cursor = batch.cursor
+    assert sorted(seen) == sorted(f"doc{i}.md" for i in range(6))     # all of them, once each
+    assert len(seen) == len(set(seen))
+    assert src.read(cursor).items == []                               # and then it is quiet
+
+
+def test_files_sharing_a_change_time_at_the_first_cap_are_not_stranded(tmp_path):
+    """Documents copied in together share a change time exactly. If the first run's cap lands
+    inside such a group, whatever is left sits on the mark behind — newer than nothing, older
+    than nothing — and would never be read again."""
+    root = tmp_path / "Documents"
+    root.mkdir()
+    base = time.time() + 300
+    (root / "newest.md").write_text("The newest document, long enough to keep.")
+    os.utime(root / "newest.md", (base + 100, base + 100))
+    for i in range(3):
+        doc = root / f"same{i}.md"
+        doc.write_text(f"Copied in together, number {i}, long enough to keep.")
+        os.utime(doc, (base, base))                      # one time, to the last decimal
+    src = files_source(root, limit=2, now=base + 1000)   # the cap lands inside the group
+
+    seen, cursor = [], None
+    for _ in range(6):
+        batch = src.read(cursor)
+        seen += [i.title for i in batch.items]
+        cursor = batch.cursor
+    assert sorted(seen) == ["newest.md", "same0.md", "same1.md", "same2.md"]
+
+
+def test_files_do_not_reach_back_further_than_days(tmp_path):
+    """`days` is what stops reaching back: how much of the past is worth reading at all."""
+    root = tmp_path / "Documents"
+    root.mkdir()
+    now = time.time() + 400 * DAY            # the scan happens long after these were written
+    for name, when in (("recent.md", now - 10 * DAY), ("ancient.md", time.time())):
+        doc = root / name
+        doc.write_text("Long enough to be worth keeping at all, this one.")
+        os.utime(doc, (when, when))          # ancient.md keeps the time it was really made
+    cfg = src_cfg(enabled=True, paths=[str(root)], max_files_per_run=1, days=365)
+    src = files.FilesSource(cfg, now=now)
+
+    seen, cursor = [], None
+    for _ in range(4):
+        batch = src.read(cursor)
+        seen += [i.title for i in batch.items]
+        cursor = batch.cursor
+    assert seen == ["recent.md"]                      # the one from 400 days ago is left alone
+
+
+def test_a_files_cursor_from_before_there_were_two_marks_still_works(docs):
+    """It says how far forward the source had got, and nothing about how far back, so reaching
+    back starts from there."""
+    src = files_source(docs)
+    first = src.read(None)
+    old_style = repr(files.marks(first.cursor)[0])
+    again = src.read(old_style)
+    assert files.marks(again.cursor)[0] == pytest.approx(files.marks(first.cursor)[0])
 
 
 def test_files_leaves_icloud_only_documents_alone(docs, monkeypatch):
@@ -270,7 +347,7 @@ def test_files_a_document_dated_far_ahead_waits_instead_of_blocking(docs):
     src = files_source(docs, now=now)
     batch = src.read(None)
     assert "wrong-clock.md" not in {i.title for i in batch.items}
-    assert float(batch.cursor) <= now
+    assert files.marks(batch.cursor)[0] <= now
     fresh = docs / "fresh.md"
     fresh.write_text("Written the next day, and it must still be read.")
     later = files_source(docs, now=now + 86400).read(batch.cursor)
@@ -280,7 +357,7 @@ def test_files_a_document_dated_far_ahead_waits_instead_of_blocking(docs):
 def test_files_equal_times_at_the_cap_are_read_together(docs):
     src = files_source(docs, limit=1)
     cursor = src.read(None).cursor
-    t = float(cursor) + 10
+    t = files.marks(cursor)[0] + 10
     for name in ("x.md", "y.md"):
         p = docs / name
         p.write_text(f"Document {name} with enough text to keep.")
@@ -295,11 +372,11 @@ def test_files_incremental(docs):
     assert src.read(first.cursor).items == []
     new = docs / "fresh.md"
     new.write_text("A brand new note about the dentist appointment.")
-    future = float(first.cursor) + 10
+    future = files.marks(first.cursor)[0] + 10
     os.utime(new, (future, future))
     second = src.read(first.cursor)
     assert [i.title for i in second.items] == ["fresh.md"]
-    assert float(second.cursor) >= future
+    assert files.marks(second.cursor)[0] >= future
 
 
 def test_files_first_run_cap_prefers_newest(docs):
@@ -314,7 +391,7 @@ def test_files_first_run_cap_prefers_newest(docs):
 def test_files_incremental_cap_is_oldest_first(docs):
     src = files_source(docs, limit=1)
     cursor = src.read(None).cursor
-    base_t = float(cursor)
+    base_t = files.marks(cursor)[0]
     for i, name in enumerate(["b.md", "a.md"]):
         p = docs / name
         p.write_text(f"Document {name} with enough text to keep.")
@@ -342,7 +419,7 @@ def test_files_status(hearth_home):
 
 def test_files_empty_folder_keeps_cursor(hearth_home):
     (hearth_home / "Empty").mkdir()
-    assert files_source(hearth_home / "Empty").read("5.0").cursor == "5.0"
+    assert files.marks(files_source(hearth_home / "Empty").read("5.0").cursor) == (5.0, 5.0)
 
 
 # --- notes ----------------------------------------------------------------------------------
@@ -383,7 +460,7 @@ def test_notes_skips_locked_deleted_and_corrupt(notes_db):
     assert batch.items[1].text == "Groceries\nmilk, eggs"
     assert batch.items[1].meta == {"folder": "Notes"}
     # Locked / deleted notes are filtered in SQL, so they never move the cursor.
-    assert float(batch.cursor) == pytest.approx(NOW - 2 * DAY, abs=1)
+    assert files.marks(batch.cursor)[0] == pytest.approx(NOW - 2 * DAY, abs=1)
 
 
 def test_notes_incremental(notes_db):

@@ -109,6 +109,11 @@ run them, read your notes, and see every log.
 .venv/bin/hearth sources preview files      # what would be read (redacted)
 ```
 
+Files and images are read the same way as chats: the newest first, then further back a slice a
+run, until everything within `days` has been read once. `days` is what stops it — how much of
+the past is worth reading at all — and widening it later reaches further back rather than only
+forward.
+
 Databases are copied to a private temp folder, read, and deleted; originals are never opened for
 writing. Chat sources start off, and read only the chats you list in `include_chats`. To take in
 a whole app instead, set `chats = "all"`: every conversation except the ones in `exclude_chats`
