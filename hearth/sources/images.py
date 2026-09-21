@@ -220,11 +220,17 @@ class ImagesSource(Source):
             # Nothing new, so reach further back: the newest of the images never been to, read
             # from the newest down, so that what has been read stays in one piece.
             older = sorted((f for f in images if f[1] < back), key=lambda f: f[1], reverse=True)
-            slice_ = older[: self.limit]
+            # `take` keeps images that share the last one's time together: the mark lands below
+            # the whole group, and a group split in two would leave its tail behind for good.
+            slice_ = take(older, self.limit)
             self.stats["chosen"] = len(slice_)
             items, stop = self._items(slice_) if slice_ else ([], None)
             reached = slice_ if stop is None else slice_[:stop]
             if stop is not None:
+                # Text recognition gave up part-way. Anything sharing a time with the first
+                # image it didn't reach waits too, so the mark stays above that whole group.
+                boundary = slice_[stop][1]
+                reached = [f for f in reached if f[1] > boundary]
                 self.stats["waiting"] = len(slice_) - stop
             if reached:
                 back = min(t for _, t, _ in reached)
