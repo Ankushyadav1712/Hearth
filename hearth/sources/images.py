@@ -92,6 +92,7 @@ class ImagesSource(Source):
         self.roots = [r for r in roots if not _in_library(r, library)]
         self.library_roots = len(roots) - len(self.roots)
         self.limit = max(0, cfg.max_items)
+        self.days = max(0, cfg.days)     # how far back reaching back may go
         self.ocr = ocr if ocr is not None else OcrEngine()
         self.vision = vision
         self.now = now
@@ -157,6 +158,12 @@ class ImagesSource(Source):
         self.stats = Counter(library_roots=self.library_roots)
         self._vision_ok = None
         since, back = marks(cursor)
+        # `days` is the floor for reaching back: how much of the past is worth reading at all.
+        floor = (time.time() if self.now is None else self.now) - self.days * 86400 \
+            if self.days else None
+        def within(when: float) -> bool:
+            return floor is None or when >= floor
+
         if back is None and since is not None:
             # A run once moved the forward mark without reading anything (images that were only
             # in iCloud, say). Without this, there would be no mark to reach back from and
@@ -200,7 +207,8 @@ class ImagesSource(Source):
         elif not chosen and back is not None:
             # Nothing new, so reach further back: the newest of the images never been to, read
             # from the newest down, so that what has been read stays in one piece.
-            older = sorted((f for f in images if f[1] < back), key=lambda f: f[1], reverse=True)
+            older = sorted((f for f in images if f[1] < back and within(f[1])),
+                           key=lambda f: f[1], reverse=True)
             # `take` keeps images that share the last one's time together: the mark lands below
             # the whole group, and a group split in two would leave its tail behind for good.
             slice_ = take(older, self.limit)
@@ -216,7 +224,7 @@ class ImagesSource(Source):
             if reached:
                 back = min(t for _, t, _ in reached)
         if back is not None:
-            self.stats["behind"] = sum(1 for f in images if f[1] < back)
+            self.stats["behind"] = sum(1 for f in images if f[1] < back and within(f[1]))
         if final is None and back is None:
             return Batch(items, cursor, self.notes())      # nothing read yet: start over
         return Batch(items, dump_marks(final if final is not None else since, back),

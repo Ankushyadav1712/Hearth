@@ -508,6 +508,27 @@ def test_a_group_of_older_images_waits_together_when_recognition_stops(docs):
     assert sorted(set(seen)) == ["newer.png", "newest.png", "same0.png", "same1.png"]
 
 
+def test_images_do_not_reach_back_further_than_days(tmp_path):
+    """`days` is what stops reaching back, the same as for documents: an image from before it
+    is left where it is."""
+    root = tmp_path / "Documents"
+    root.mkdir()
+    day = 86400
+    now = time.time() + 400 * day                  # the scan happens long after these were made
+    for name, when in (("recent.png", now - 10 * day), ("ancient.png", time.time())):
+        img(root, name, t=when)
+    cfg = config.SourceConfig(enabled=True, paths=[str(root)], max_items=1, days=365)
+    src = images.ImagesSource(cfg, ocr=FakeOcr({"recent.png": TEXT, "ancient.png": TEXT}),
+                              vision=None, now=now)
+
+    seen, cursor = [], None
+    for _ in range(4):
+        batch = src.read(cursor)
+        seen += [i.title for i in batch.items]
+        cursor = batch.cursor
+    assert seen == ["recent.png"]                  # the one from 400 days ago is left alone
+
+
 def test_nothing_new_and_nothing_older_never_starts_ocr(docs):
     """Text recognition costs something to start, so a run with nothing to read must not."""
     ocr = FakeOcr(unavailable="would fail")
