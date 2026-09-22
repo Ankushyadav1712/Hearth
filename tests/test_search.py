@@ -158,6 +158,51 @@ def test_the_limit_is_per_section(store, tmp_path):
     assert len(sidekick.search(store, "lease", kb_dir=kb, limit=3)["item"]) == 3
 
 
+# --- the index it searches through -----------------------------------------------------------
+
+def test_a_note_edited_outside_hearth_is_found_by_its_new_words(store, tmp_path):
+    """Notes are meant to be edited in Obsidian. The index notices by the file's timestamp,
+    so what you wrote is findable and what you deleted is not."""
+    import os
+
+    kb = tmp_path / "kb"
+    note(store, "Topics/Flat.md", "Flat", "", kb_dir=kb, body="the boiler was serviced")
+    assert sidekick.search(store, "boiler", kb_dir=kb)["note"]
+
+    file = kb / "Topics/Flat.md"
+    file.write_text("the skylight was replaced")
+    os.utime(file, (NOW + 10, NOW + 10))
+    assert [h.title for h in sidekick.search(store, "skylight", kb_dir=kb)["note"]] == ["Flat"]
+    assert sidekick.search(store, "boiler", kb_dir=kb)["note"] == []       # and the old words go
+
+
+def test_a_note_that_is_gone_leaves_the_index(store, tmp_path):
+    kb = tmp_path / "kb"
+    note(store, "Topics/Flat.md", "Flat", "", kb_dir=kb, body="the deposit is held")
+    assert sidekick.search(store, "deposit", kb_dir=kb)["note"]
+    store.conn.execute("UPDATE kb_notes SET deleted = 1 WHERE path = 'Topics/Flat.md'")
+    store.conn.commit()
+    assert sidekick.search(store, "deposit", kb_dir=kb)["note"] == []
+    assert store.conn.execute("SELECT COUNT(*) FROM note_search").fetchone()[0] == 0
+
+
+def test_the_index_only_decides_what_to_look_at_not_what_wins(store, tmp_path):
+    """Ranking is the promise; the index is only how the candidates are found. Emptying it
+    must change nothing about the answer."""
+    kb = tmp_path / "kb"
+    note(store, "Topics/Flat lease.md", "Flat lease", "about the place", kb_dir=kb, body="x")
+    note(store, "Topics/Housing.md", "Housing", "", kb_dir=kb, body="the flat lease runs on")
+    note(store, "Topics/Moving.md", "Moving", "", kb_dir=kb, body="the flat and the lease")
+    with_index = [h.title for h in sidekick.search(store, "flat lease", kb_dir=kb)["note"]]
+
+    store.conn.execute("DELETE FROM note_search")     # as it is before the first search
+    store.conn.commit()
+    store.conn.execute("DROP TABLE note_search")      # and as it would be without FTS at all
+    store.conn.commit()
+    without = [h.title for h in sidekick.search(store, "flat lease", kb_dir=kb)["note"]]
+    assert with_index == without == ["Flat lease", "Housing", "Moving"]
+
+
 # --- what is never written down ---------------------------------------------------------------
 
 def test_a_search_is_never_written_down(hearth_home, store, tmp_path, monkeypatch):

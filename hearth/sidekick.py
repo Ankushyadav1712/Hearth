@@ -15,6 +15,7 @@ in a name, then every word in a body, then any word at all. The more recent of t
 
 from __future__ import annotations
 
+import sqlite3
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -74,9 +75,14 @@ class Hit:
 def score(name: str, body: str, phrase: str, terms: list[str]) -> int:
     """How well one thing answers the search, against the already-folded phrase and words.
     0 means it doesn't."""
+    return score_folded(fold(name), fold(body), phrase, terms)
+
+
+def score_folded(name_f: str, body_f: str, phrase: str, terms: list[str]) -> int:
+    """The same, for text already folded — which is how the note index keeps it, because
+    folding every candidate on every search is most of what a search used to cost."""
     if not terms:
         return 0
-    name_f, body_f = fold(name), fold(body)
     if phrase and phrase in name_f:
         return PHRASE_IN_NAME
     if phrase and phrase in body_f:
@@ -111,6 +117,54 @@ def _note_body(kb_dir: Path, path: str) -> str:
         return ""              # gone, unreadable, or in a folder macOS keeps from us
 
 
+def _mtime(kb_dir: Path, path: str) -> float:
+    try:
+        return (kb_dir / path).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def refresh(store: Store, notes: list, kb_dir: Path) -> None:
+    """Keep the copy of each note's words beside the rest of Hearth's state, so a search reads
+    the index rather than the whole knowledge base. A note is re-read only when the file has
+    changed — which is how an edit made in Obsidian is noticed."""
+    try:
+        known = {row["path"]: (row["mtime"] or 0.0) for row in store.conn.execute(
+            "SELECT path, mtime FROM note_search")}
+    except sqlite3.OperationalError:
+        return                 # no index here: searching reads the notes instead, as it did
+    stale, gone = [], set(known) - {row["path"] for row in notes}
+    for row in notes:
+        path = row["path"]
+        when = _mtime(kb_dir, path)
+        if path not in known or abs(known[path] - when) > 0.001:
+            stale.append((path, when, row["name"] or path,
+                          f"{row['overview'] or ''}\n{_note_body(kb_dir, path)}"))
+    if not stale and not gone:
+        return
+    with store.tx() as conn:
+        for path in gone:
+            conn.execute("DELETE FROM note_search WHERE path = ?", (path,))
+        for path, when, name, body in stale:
+            conn.execute("DELETE FROM note_search WHERE path = ?", (path,))
+            conn.execute(
+                "INSERT INTO note_search (path, mtime, name, body, folded_name, folded_body) "
+                "VALUES (?,?,?,?,?,?)", (path, when, name, body, fold(name), fold(body)))
+
+
+def shortlist(store: Store, terms: list[str]) -> dict[str, tuple[str, str]]:
+    """The notes worth ranking: the ones whose words include any of these. Everything the
+    ranking then does is unchanged — this only saves reading the rest."""
+    query = " OR ".join(f'"{w}"*' for w in terms)
+    try:
+        rows = store.conn.execute(
+            "SELECT path, name, body, folded_name, folded_body FROM note_search "
+            "WHERE note_search MATCH ?", (query,)).fetchall()
+    except sqlite3.OperationalError:
+        return {}              # a query the index can't parse: fall back to reading the notes
+    return {r["path"]: (r["name"], r["body"], r["folded_name"], r["folded_body"]) for r in rows}
+
+
 def search(store: Store, query: str, kb_dir: Path | None = None,
            limit: int = PER_KIND, now: float | None = None) -> dict[str, list[Hit]]:
     """What Hearth knows about `query`, by kind, best first."""
@@ -119,6 +173,7 @@ def search(store: Store, query: str, kb_dir: Path | None = None,
     now = time.time() if now is None else now
     kb_dir = kb_dir if kb_dir is not None else config.load().kb_dir
     found: dict[str, list[Hit]] = {"card": [], "note": [], "item": []}
+    texts: dict[tuple, str] = {}       # kept aside: only the results shown need a snippet
     if not terms:
         return found
 
@@ -127,23 +182,40 @@ def search(store: Store, query: str, kb_dir: Path | None = None,
         s = score(row["title"] or "", row["why"] or "", phrase, terms)
         if s:
             found["card"].append(Hit("card", clean_text(row["title"] or ""), str(row["id"]),
-                                     snippet(row["why"] or "", terms), row["created_at"] or 0.0, s))
+                                     "", row["created_at"] or 0.0, s))
+            texts[("card", str(row["id"]))] = row["why"] or ""
 
-    for row in store.conn.execute(
-            "SELECT path, name, overview, updated_at FROM kb_notes WHERE deleted = 0"):
-        body = _note_body(kb_dir, row["path"])
-        text = f"{row['overview'] or ''}\n{body}"
-        s = score(row["name"] or row["path"], text, phrase, terms)
+    notes = store.conn.execute(
+        "SELECT path, name, overview, updated_at FROM kb_notes WHERE deleted = 0").fetchall()
+    refresh(store, notes, kb_dir)
+    indexed = shortlist(store, terms)
+    for row in notes:
+        if row["path"] in indexed:
+            name, text, name_f, text_f = indexed[row["path"]]
+        else:
+            if indexed:
+                continue       # the index has this note and it holds none of these words
+            name = row["name"] or row["path"]
+            text = f"{row['overview'] or ''}\n{_note_body(kb_dir, row['path'])}"
+            name_f, text_f = fold(name), fold(text)
+        s = score_folded(name_f or fold(row["path"]), text_f, phrase, terms)
         if s:
-            found["note"].append(Hit("note", clean_text(row["name"] or row["path"]), row["path"],
-                                     snippet(text, terms), row["updated_at"] or 0.0, s))
+            found["note"].append(Hit("note", clean_text(name or row["path"]), row["path"],
+                                     "", row["updated_at"] or 0.0, s))
+            texts[("note", row["path"])] = text
 
     for row in store.conn.execute(
             "SELECT title, summary, source, ts, verdict FROM items WHERE verdict != 'junk'"):
         s = score(row["title"] or "", row["summary"] or "", phrase, terms)
         if s:
             found["item"].append(Hit("item", clean_text(row["title"] or ""), row["source"],
-                                     snippet(row["summary"] or "", terms), row["ts"] or 0.0, s,
+                                     "", row["ts"] or 0.0, s,
                                      sensitive=row["verdict"] == "sensitive"))
+            texts[(row["title"] or "", row["source"])] = row["summary"] or ""
 
-    return {kind: sorted(hits, key=lambda h: h.order)[:limit] for kind, hits in found.items()}
+    shown = {kind: sorted(hits, key=lambda h: h.order)[:limit] for kind, hits in found.items()}
+    for kind, hits in shown.items():
+        for hit in hits:
+            key = (hit.title, hit.where) if kind == "item" else (kind, hit.where)
+            hit.snippet = snippet(texts.get(key, ""), terms)
+    return shown

@@ -73,7 +73,7 @@ def test_a_v3_database_upgrades_and_keeps_its_runs_and_cards(hearth_home):
     conn.commit()
     conn.close()
     with Store() as s:
-        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == store_mod.SCHEMA_VERSION
         [run] = runs(s)
         assert run["status"] == "ok" and run["origin"] == "" and run["pid"] is None
         assert s.conn.execute("SELECT claimed_at FROM cards").fetchone()[0] is None
@@ -488,7 +488,7 @@ def test_an_interrupted_upgrade_changes_nothing_and_the_next_one_works(hearth_ho
     conn.close()
     monkeypatch.setattr(Store, "_add_columns", real)
     with Store() as s:
-        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == store_mod.SCHEMA_VERSION
 
 
 def test_many_processes_opening_an_old_database_at_once_all_succeed(hearth_home):
@@ -499,7 +499,7 @@ def test_many_processes_opening_an_old_database_at_once_all_succeed(hearth_home)
     results = [(p.wait(), p.stderr.read().decode()) for p in procs]
     assert all(rc == 0 for rc, _ in results), results
     with Store() as s:
-        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == store_mod.SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("damage", ["newer", "garbage"])
