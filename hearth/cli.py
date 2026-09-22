@@ -477,6 +477,46 @@ def cmd_find(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sidekick(args: argparse.Namespace) -> int:
+    """The one key that opens Hearth's panel, from any app."""
+    from . import hotkey, status
+
+    path = config.config_path()
+    cfg = config.load()
+    if args.action is None or args.action == "show":
+        if not cfg.sidekick.key:
+            print("No key is set, so no panel opens and Hearth registers nothing.\n"
+                  "Set one with `hearth sidekick key cmd-shift-space`.")
+            return 0
+        try:
+            print(f"{hotkey.parse(cfg.sidekick.key)['text']}  (from {path})")
+        except hotkey.BadKey as e:
+            print(f"The key in {path} can't be used: {e}", file=sys.stderr)
+            return 1
+        return 0
+
+    combo = " ".join(args.combo).strip()
+    if args.off or combo in ("off", "none", ""):
+        written, combo = "no key", ""
+    else:
+        try:
+            written = hotkey.parse(combo)["text"]
+        except hotkey.BadKey as e:
+            print(f"Can't use that: {e}", file=sys.stderr)
+            return 1
+    try:
+        text = config.read_config_text(path)
+    except config.ConfigError as e:
+        print(f"{e}\nRun `hearth init` first.", file=sys.stderr)
+        return 1
+    config.write_text_atomic(path, config.set_value(text, "sidekick", "key", combo))
+    with Store() as store:
+        status.refresh(config.load(), store)
+    print(f"Hearth's panel opens with {written}." if combo else
+          "Hearth's panel is off: no key is registered.")
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     with Store() as store:
         rows = store.recent("audit", args.limit)
@@ -1005,6 +1045,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("words", nargs="*", help="what to look for")
     s.add_argument("-n", "--limit", type=int, default=10, help="results per section")
     s.set_defaults(func=cmd_find)
+
+    s = sub.add_parser("sidekick", help="the one key that opens Hearth's panel")
+    s.add_argument("action", nargs="?", choices=["show", "key"])
+    s.add_argument("combo", nargs="*", help="e.g. cmd-shift-space")
+    s.add_argument("--off", action="store_true", help="register no key at all")
+    s.set_defaults(func=cmd_sidekick)
 
     s = sub.add_parser("audit", help="every action Hearth has carried out")
     s.add_argument("-n", "--limit", type=int, default=50)

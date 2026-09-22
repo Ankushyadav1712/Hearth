@@ -200,11 +200,26 @@ def test_the_snapshot_has_the_published_shape(store, cfg):
     snap = status.snapshot(cfg, store)
     assert snap["schema"] == 1 and snap["cards"] == []
     assert set(snap) == {"schema", "generated_at", "hearth_version", "app_source", "kb",
-                         "schedule", "run", "attention", "counts", "cards", "claimed"}
+                         "hotkey", "schedule", "run", "attention", "counts", "cards", "claimed"}
+    assert snap["hotkey"] is None           # no key is set until someone asks for one
     assert set(snap["run"]) == {"active", "last", "last_success_at", "last_nightly",
                                 "nightly_base_at", "interrupted", "interrupted_at"}
     assert snap["run"]["last"]["origin"] == "manual" and snap["counts"]["kept"] == 1
     assert snap["kb"] == {"path": str(cfg.kb_dir), "exists": False, "protected": False}
+
+
+def test_the_key_reaches_the_app_as_the_app_needs_it(store, cfg):
+    """The app registers what status.json says, and checks it again against its own table."""
+    cfg.sidekick.key = "cmd-shift-space"
+    snap = status.snapshot(cfg, store)
+    assert snap["hotkey"] == {"keycode": 49, "modifiers": 768, "text": "\u21e7\u2318Space"}
+
+
+def test_a_key_that_cannot_be_used_reaches_the_app_as_no_key(store, cfg):
+    """Rather than a combination the app would have to refuse. `hearth doctor` says what is
+    wrong with it; the app simply registers nothing."""
+    cfg.sidekick.key = "cmd-c"
+    assert status.snapshot(cfg, store)["hotkey"] is None
 
 
 def test_source_problems_come_only_from_the_nightly_job(store, cfg, monkeypatch):

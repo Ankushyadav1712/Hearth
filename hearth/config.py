@@ -124,6 +124,11 @@ hour = 3
 minute = 0
 require_ac_power = true
 
+[sidekick]
+key = ""                        # e.g. "cmd-shift-space": one key opens Hearth's panel from any
+                                # app. Empty means no key is registered at all.
+                                # Set it with `hearth sidekick key cmd-shift-space`.
+
 [mcp.clients.default]
 allow = ["*"]
 deny = []
@@ -168,6 +173,11 @@ class Privacy:
 
 
 @dataclass
+class Sidekick:
+    key: str = ""          # empty: no key is registered and no panel opens
+
+
+@dataclass
 class Schedule:
     hour: int = 3
     minute: int = 0
@@ -201,6 +211,7 @@ class Config:
     sources: dict[str, SourceConfig] = field(default_factory=dict)
     privacy: Privacy = field(default_factory=Privacy)
     schedule: Schedule = field(default_factory=Schedule)
+    sidekick: Sidekick = field(default_factory=Sidekick)
     mcp_clients: dict[str, McpClient] = field(default_factory=dict)
 
     @property
@@ -286,6 +297,7 @@ def parse(raw: dict) -> Config:
         kb_path=kb.get("path", "~/Hearth Knowledge"),
         privacy=_pick(Privacy, raw.get("privacy", {}), "privacy"),
         schedule=_pick(Schedule, raw.get("schedule", {}), "schedule"),
+        sidekick=_pick(Sidekick, raw.get("sidekick", {}), "sidekick"),
     )
     for name, section in _table(raw.get("sources", {}), "sources").items():
         if name not in SOURCE_NAMES:
@@ -314,6 +326,12 @@ def parse(raw: dict) -> Config:
                           'e.g. "you@gmail.com"')
     if not (0 <= cfg.schedule.hour <= 23 and 0 <= cfg.schedule.minute <= 59):
         raise ConfigError("[schedule] hour must be 0-23 and minute 0-59")
+    if cfg.sidekick.key:
+        from .hotkey import BadKey, parse
+        try:
+            parse(cfg.sidekick.key)
+        except BadKey as e:
+            raise ConfigError(f"[sidekick] key: {e}") from None
     for name, source in cfg.sources.items():
         if source.chats not in CHAT_MODES:
             raise ConfigError(f"[sources.{name}] chats must be one of "
@@ -670,6 +688,59 @@ def _exclusive_backup(path: Path, data: bytes) -> Path:
             backup.unlink(missing_ok=True)
             raise
         return backup
+
+
+def set_value(text: str, section: str, key: str, value: str) -> str:
+    """The config text with one setting changed, and nothing else touched: comments, spacing
+    and every other line stay exactly as they were. The result is parsed again and the setting
+    read back before it is returned, so a wrong edit is never written."""
+    line = f"{key} = {_toml_string(value)}"
+    lines = text.split("\n")
+    inside, done = False, False
+    target = tuple(section.split("."))
+    for i, raw in enumerate(lines):
+        if _header_kind(raw):
+            inside = _header_path(raw) == target
+            continue
+        if inside and "=" in raw and raw.split("=", 1)[0].strip() == key:
+            _, _, after = raw.partition("=")
+            before_hash, hash_, comment = after.partition("#")
+            # Keep the note beside the setting exactly where its author put it.
+            pad = before_hash[len(before_hash.rstrip()):]
+            lines[i] = line + (pad + hash_ + comment if hash_ else "")
+            done = True
+            break
+    if not done:
+        for i, raw in enumerate(lines):
+            if _header_kind(raw) and _header_path(raw) == target:
+                lines.insert(i + 1, line)
+                done = True
+                break
+    if not done:
+        lines = text.split("\n") + ["", f"[{section}]", line]
+    candidate = "\n".join(lines)
+
+    parsed = _loads(candidate, "the changed config")
+    got = parsed
+    for part in section.split("."):
+        got = got.get(part, {}) if isinstance(got, dict) else {}
+    if not isinstance(got, dict) or got.get(key) != value:
+        raise ConfigError(f"could not set [{section}] {key} without changing the rest of "
+                          f"{config_path()}; edit it by hand")
+    return candidate
+
+
+def _toml_string(value: str) -> str:
+    """A TOML basic string: the few characters that must be escaped, and nothing clever."""
+    out = value.replace("\\", "\\\\").replace('"', '\\"')
+    for bad, good in (("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t")):
+        out = out.replace(bad, good)
+    return f'"{out}"'
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write a config the caller has already built (see set_value)."""
+    _write_atomic(path, text)
 
 
 def _write_atomic(path: Path, text: str) -> None:

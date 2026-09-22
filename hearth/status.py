@@ -81,6 +81,20 @@ def _schedule(cfg: config.Config) -> dict:
     return info
 
 
+def _hotkey(cfg: config.Config) -> dict | None:
+    """The key that opens the panel, as the app needs it: a key code, Carbon's modifier mask,
+    and the combination written out. None when no key is set, which is the default — Hearth
+    takes a key only when asked for one. The app checks all of it again before registering."""
+    from . import hotkey
+
+    if not cfg.sidekick.key:
+        return None
+    try:
+        return hotkey.parse(cfg.sidekick.key)
+    except hotkey.BadKey:
+        return None            # `hearth doctor` says what is wrong with it; the app just sees none
+
+
 def _kb(cfg: config.Config) -> dict:
     kb = cfg.kb_dir
     protected = config.protected_folder(kb) is not None
@@ -138,6 +152,7 @@ def snapshot(cfg: config.Config, store: Store, now: float | None = None) -> dict
         "hearth_version": __version__,
         "app_source": _app_source(),
         "kb": _kb(cfg),
+        "hotkey": _hotkey(cfg),
         "schedule": schedule,
         "run": {
             "active": ({"pid": active.get("pid"), "origin": active.get("origin"),

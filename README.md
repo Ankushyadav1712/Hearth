@@ -302,6 +302,23 @@ every card change also rewrites `~/.hearth/menubar/status.json` (readable by you
 menu bar: the same counts and statuses, plus the waiting cards (their titles and what they would
 do), never item summaries, note text or logs.
 
+### One key, from anywhere
+
+```sh
+.venv/bin/hearth sidekick key cmd-shift-space   # or any key you like
+.venv/bin/hearth sidekick                       # what is set
+.venv/bin/hearth sidekick key --off             # register nothing
+```
+
+Hearth registers **no key at all** until you ask for one. The key must hold ⌘, ⌥ or ⌃ (Shift
+alone is a capital letter), and Hearth refuses combinations macOS or your hands already own —
+⌘Space, ⌘C, ⌘Q, ⌘⇧4 and the rest — saying so rather than quietly taking them. ⌥ with a letter
+is refused too, because ⌥C types ç.
+
+The app registers it with Carbon's `RegisterEventHotKey`, which is handed one event — "your
+combination was pressed" — and never the key stream. That is why it needs no macOS permission:
+there is nothing for macOS to gate. Hearth cannot see what you type.
+
 ### In the menu bar
 
 ```sh
