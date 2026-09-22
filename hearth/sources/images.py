@@ -204,16 +204,18 @@ class ImagesSource(Source):
             # How far back this source has been is only ever what it really read. A first run
             # that recorded nothing starts over entirely, marks and all.
             back = None if final is None else min((t for _, t, _ in read_now), default=None)
-        elif not chosen and back is not None:
-            # Nothing new, so reach further back: the newest of the images never been to, read
-            # from the newest down, so that what has been read stays in one piece.
+        elif back is not None and self.limit - len(chosen) > 0 and stop is None:
+            # Whatever of this run's share is left over reaches further back: the newest of the
+            # images never been to, read from the newest down so that what has been read stays
+            # in one piece. Waiting for a run with nothing new would be waiting for ever.
             older = sorted((f for f in images if f[1] < back and within(f[1])),
                            key=lambda f: f[1], reverse=True)
             # `take` keeps images that share the last one's time together: the mark lands below
             # the whole group, and a group split in two would leave its tail behind for good.
-            slice_ = take(older, self.limit)
-            self.stats["chosen"] = len(slice_)
-            items, stop = self._items(slice_) if slice_ else ([], None)
+            slice_ = take(older, self.limit - len(chosen))
+            self.stats["chosen"] += len(slice_)
+            older_items, stop = self._items(slice_) if slice_ else ([], None)
+            items = items + older_items
             reached = slice_ if stop is None else slice_[:stop]
             if stop is not None:
                 # Text recognition gave up part-way. Anything sharing a time with the first

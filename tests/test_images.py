@@ -508,6 +508,24 @@ def test_a_group_of_older_images_waits_together_when_recognition_stops(docs):
     assert sorted(set(seen)) == ["newer.png", "newest.png", "same0.png", "same1.png"]
 
 
+def test_images_reach_back_even_when_something_new_turned_up(docs):
+    """The same as for documents: a run with a new screenshot in it still reaches back with
+    whatever of its share is left."""
+    t = time.time() + 300
+    for i in range(5):
+        img(docs, f"shot{i}.png", t=t + i)
+    names = [f"shot{i}.png" for i in range(5)] + ["arrived.png"]
+    ocr = FakeOcr({n: TEXT for n in names})
+    src = source(docs, ocr, limit=2)
+    cursor = src.read(None).cursor                     # reads shot4 and shot3
+
+    img(docs, "arrived.png", t=t + 50)                 # something new
+    batch = src.read(cursor)
+    titles = [i.title for i in batch.items]
+    assert "arrived.png" in titles
+    assert any(t.startswith("shot") for t in titles)   # reached back as well
+
+
 def test_images_do_not_reach_back_further_than_days(tmp_path):
     """`days` is what stops reaching back, the same as for documents: an image from before it
     is left where it is."""

@@ -251,6 +251,29 @@ def test_files_reach_back_until_everything_has_been_read_once(tmp_path, limit):
     assert src.read(cursor).items == []                               # and then it is quiet
 
 
+def test_files_reach_back_even_when_something_new_turned_up(tmp_path):
+    """A few new documents most days is the normal state of a Downloads folder. If reaching
+    back waited for a day with nothing new, the backlog would sit where it is for ever."""
+    root = tmp_path / "Documents"
+    root.mkdir()
+    base = time.time() + 300
+    for i in range(5):
+        doc = root / f"doc{i}.md"
+        doc.write_text(f"Document {i}, long enough to be worth keeping at all.")
+        os.utime(doc, (base + i, base + i))
+    src = files_source(root, limit=2, now=base + 1000)
+    cursor = src.read(None).cursor                     # reads doc4 and doc3
+
+    fresh = root / "arrived.md"                        # something new, as happens most days
+    fresh.write_text("Arrived today, long enough to be worth keeping at all.")
+    os.utime(fresh, (base + 50, base + 50))
+
+    batch = src.read(cursor)
+    titles = [i.title for i in batch.items]
+    assert "arrived.md" in titles                      # the new one first
+    assert any(t.startswith("doc") for t in titles)    # and the run's leftover room reaches back
+
+
 def test_files_sharing_a_change_time_at_the_first_cap_are_not_stranded(tmp_path):
     """Documents copied in together share a change time exactly. If the first run's cap lands
     inside such a group, whatever is left sits on the mark behind — newer than nothing, older
