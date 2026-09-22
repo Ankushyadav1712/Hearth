@@ -277,14 +277,17 @@ class FilesSource(Source):
         if new_cursor is None:
             return Batch([], cursor, notes)
 
-        if not chosen and back is not None:
-            # Nothing new, so reach further back — no further than `days`, which is what the
-            # setting means here: how much of the past is worth reading at all.
+        room = self.limit - len(chosen)
+        if room > 0 and back is not None:
+            # Whatever of this run's share is left over reaches further back — no further than
+            # `days`. Waiting for a day with nothing new would be waiting for ever: a handful
+            # of new documents most days would hold the backlog exactly where it is.
             older = sorted((f for f in files if f[1] < back and (floor is None or f[1] >= floor)),
                            key=lambda f: f[1], reverse=True)
-            chosen = take(older, self.limit)
-            if chosen:
-                back = min(t for _, t in chosen)
+            reaching = take(older, room)
+            if reaching:
+                back = min(t for _, t in reaching)
+                chosen = chosen + reaching
         if back is not None:
             behind = sum(1 for _, t in files if t < back and (floor is None or t >= floor))
             if behind:
