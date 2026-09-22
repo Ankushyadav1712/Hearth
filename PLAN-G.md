@@ -2,7 +2,8 @@
 
 > One key, from any app including a full-screen one, opens a panel showing what Hearth is waiting to do and finding anything it already knows. It never waits on the model, and the app still holds no macOS permission.
 
-Status: **proposed 2026-09-21, awaiting approval** · Base: `main` @ d824cea
+Status: **approved 2026-09-21 (PR #28); G1 merged (PR #29); G2-G4 held until
+`hearth find` has been used on the real knowledge base** · Base: `main` @ d824cea
 
 Three designs were written independently and judged by a security reviewer, an engineer who would
 have to build it here, and the user's own interest. This plan takes the highest-scoring one
@@ -100,11 +101,17 @@ The judges were right to push here, and the answer has three parts:
    panel too. A stray keystroke landing in a just-opened panel cannot run anything.
 2. **The panel takes key focus explicitly** when it opens, so keystrokes go to it rather than
    splitting between it and the app behind. Losing focus closes it; Esc closes it.
-3. **(unverified)** Whether a `.nonactivatingPanel` in an `LSUIElement` app whose only Scene is a
-   `MenuBarExtra` can take key input at all has not been proven on this Mac. **G2 starts by
-   proving it** with a throwaway 20-line program, run once, together, before anything else is
-   built. If it cannot, the typed half of G is cut and the panel becomes a keyboard-driven view
-   of what is waiting — still useful, and the rest of the plan stands.
+3. **Settled 2026-09-22, and it corrects this plan.** A panel in an app with no Dock icon —
+   exactly Hearth.app's posture — does take key input: a spike built with the Command Line
+   Tools reported `isKeyWindow: true`, `canBecomeKey: true`, and a text field as first
+   responder. So the typed half of G is viable.
+
+   What the spike also showed is that the app **activates** when the panel becomes key. A panel
+   cannot both appear without activating and accept typing; those are the same switch. The
+   honest design is Spotlight's: the panel takes focus. That is better for §4.2's real worry —
+   keystrokes go to the panel rather than splitting between it and the app behind — and it
+   means the app behind loses focus while the panel is open, which the README should say
+   plainly rather than implying the panel is invisible to the system.
 
 ### 4.3 Instant, then deep
 
