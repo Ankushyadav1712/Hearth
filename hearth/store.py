@@ -17,7 +17,7 @@ from typing import Any, Iterator
 
 from . import config
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS items (
@@ -123,8 +123,31 @@ V4_COLUMNS = [("runs", "origin", "TEXT NOT NULL DEFAULT ''"), ("runs", "pid", "I
 # finishing): they were interrupted, whatever they're doing is over.
 SCHEMA_V4 = "UPDATE runs SET status='interrupted' WHERE status='running';"
 
+# A note's own words, so finding something doesn't mean reading every file in the knowledge
+# base. `path` and `mtime` are carried but not indexed: the mtime says when the copy here went
+# stale, which is how a note edited in Obsidian is noticed. Diacritics are folded by the
+# tokeniser, the same way hearth/sidekick.py folds a query.
+SCHEMA_V5 = """
+CREATE VIRTUAL TABLE note_search USING fts5(
+    path UNINDEXED, mtime UNINDEXED, name, body,
+    tokenize='unicode61 remove_diacritics 2'
+);
+"""
+
+# The same words again with case and accents already folded away, because folding them on every
+# search is most of what a search costs. The index is rebuilt from the notes when this lands.
+SCHEMA_V6 = """
+DROP TABLE IF EXISTS note_search;
+CREATE VIRTUAL TABLE note_search USING fts5(
+    path UNINDEXED, mtime UNINDEXED, name, body,
+    folded_name UNINDEXED, folded_body UNINDEXED,
+    tokenize='unicode61 remove_diacritics 2'
+);
+"""
+
 # MIGRATIONS[n] upgrades a database from version n-1 to n.
-MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4}
+MIGRATIONS = {1: SCHEMA_V1, 2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5,
+              6: SCHEMA_V6}
 
 
 # When an item became "news": its own date, but never later than when Hearth read it. Upcoming

@@ -191,7 +191,9 @@ so this only spends that work:
 ```
 
 No model is consulted, nothing is fetched, and nothing about a search is written down — not the
-words, not that one happened. Ranking is fixed so you can predict it: the whole phrase in a
+words, not that one happened. Hearth keeps a copy of each note's words beside its other state so
+a search doesn't read the whole knowledge base; a note is re-read when its file changes, which
+is how an edit made in Obsidian is noticed. Ranking is fixed so you can predict it: the whole phrase in a
 name, then the phrase in a body, then every word in a name, then in a body, then any word at
 all; the more recent of two equals wins. A search over a few hundred notes takes about a quarter
 of a second, because every note's body is read from disk.
